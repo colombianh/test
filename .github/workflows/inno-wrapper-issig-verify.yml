@@ -1,0 +1,236 @@
+name: Inno Setup 6.7.1 wrapper publisher signature only
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_workflow_sha:
+        description: Exactly the independently reviewed 40-hex workflow commit
+        required: true
+        type: string
+permissions: {}
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'colombianh/test' &&
+      github.repository_id == '1501192751' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/main'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 2
+    steps:
+      - name: Stream two publisher assets and verify the exact wrapper ISSig
+        shell: pwsh
+        env:
+          NOT_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+          REVIEWED_SHA_PIN: ${{ inputs.reviewed_workflow_sha }}
+          POWERSHELL_TELEMETRY_OPTOUT: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          function Require([bool] $Condition) {
+              if (-not $Condition) { throw [System.InvalidOperationException]::new('Scope gate refused') }
+          }
+          function Same([string] $A, [string] $B) {
+              return [string]::Equals($A, $B, [System.StringComparison]::Ordinal)
+          }
+
+          # Metadata-only trust anchor: pinned GitHub image/runtime and exact immutable vendor release.
+          $wrapperName = 'innosetup-6.7.1.exe'
+          $sigName = 'innosetup-6.7.1.exe.issig'
+          $wrapperSHA = '4d11e8050b6185e0d49bd9e8cc661a7a59f44959a621d31d11033124c4e8a7b0'
+          $sigSHA = '09ea9b9931a562cae199fecd76583cab22d0a50506912d211a5cfb2fe4ebf2c5'
+          $wrapperMax = 11534336
+          $keyID = 'def020edee3c4835fd54d85eff8b66d4d899b22a777353ca4a114b652e5e7a28'
+          $keyX = '515dc7d6c16d4a46272ceb3d158c5630a96466ab4d948e72c2029d737c823097'
+          $keyY = 'f3c21f6b5156c52a35f6f28016ee3e31a3ded60c325b81fb7b1f88c221081a61'
+
+          # One bounded HTTP entity. Sidecar retained in RAM; wrapper bytes only reach the hash API.
+          function ReceivePinnedAsset(
+              [System.Net.Http.HttpClient] $Client, [string] $Name, [int] $Size,
+              [string] $SHA256, [bool] $Retain, [System.Threading.CancellationToken] $Token
+          ) {
+              Require ((Same $Name $sigName) -or (Same $Name $wrapperName))
+              Require ($Size -gt 0 -and $Size -le $wrapperMax -and (-not $Retain -or $Size -eq 376))
+              $uri = [uri]::new('https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/' + $Name)
+              for ($hop = 0; $hop -lt 2; $hop++) {
+                  $Token.ThrowIfCancellationRequested()
+                  $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $uri)
+                  try {
+                      $request.Headers.ConnectionClose = $true
+                      $request.Headers.AcceptEncoding.ParseAdd('identity')
+                      $request.Headers.UserAgent.ParseAdd('InnoSetup-Publisher-Bytes-Check/1')
+                      $response = $Client.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $Token).GetAwaiter().GetResult()
+                      try {
+                          if ([int]$response.StatusCode -in @(301, 302, 303, 307, 308)) {
+                              Require ($hop -eq 0)
+                              $locations = @($response.Headers.GetValues('Location'))
+                              Require ($locations.Count -eq 1 -and $locations[0] -cmatch '\A[\x21-\x7e]{1,4096}\z')
+                              $next = [uri]::new($locations[0], [System.UriKind]::Absolute)
+                              Require ((Same $next.Scheme 'https') -and
+                                       (Same $next.IdnHost 'release-assets.githubusercontent.com') -and
+                                       $next.IsDefaultPort -and $next.UserInfo.Length -eq 0 -and $next.Fragment.Length -eq 0 -and
+                                       $next.AbsolutePath -cmatch '\A/github-production-release-asset/2527983/[A-Za-z0-9-]+\z')
+                              $uri = $next
+                              continue
+                          }
+                          Require ([int]$response.StatusCode -eq 200)
+                          $encodings = @($response.Content.Headers.ContentEncoding)
+                          Require ($encodings.Count -eq 0 -or ($encodings.Count -eq 1 -and (Same $encodings[0] 'identity')))
+                          $length = $response.Content.Headers.ContentLength
+                          Require ($null -eq $length -or $length -eq $Size)
+                          $stream = $response.Content.ReadAsStreamAsync($Token).GetAwaiter().GetResult()
+                          $h = $null
+                          $buffered = $null
+                          try {
+                              $h = [System.Security.Cryptography.IncrementalHash]::CreateHash([System.Security.Cryptography.HashAlgorithmName]::SHA256)
+                              if ($Retain) { $buffered = [System.IO.MemoryStream]::new($Size) }
+                              [byte[]]$buffer = [byte[]]::new(65536)
+                              [int]$done = 0
+                              while ($true) {
+                                  $Token.ThrowIfCancellationRequested()
+                                  [int]$want = [Math]::Min($buffer.Length, $Size + 1 - $done)
+                                  [int]$n = $stream.ReadAsync($buffer, 0, $want, $Token).GetAwaiter().GetResult()
+                                  if ($n -eq 0) { break }
+                                  $done += $n
+                                  Require ($done -le $Size)
+                                  $h.AppendData($buffer, 0, $n)
+                                  if ($Retain) { $buffered.Write($buffer, 0, $n) }
+                              }
+                              $Token.ThrowIfCancellationRequested()
+                              Require ($done -eq $Size)
+                              $actual = [Convert]::ToHexString($h.GetHashAndReset()).ToLowerInvariant()
+                              Require (Same $actual $SHA256)
+                              [byte[]]$saved = $null
+                              if ($Retain) { $saved = $buffered.ToArray() }
+                              return [pscustomobject]@{ Bytes = $saved; Length = $done }
+                          } finally {
+                              if ($null -ne $buffered) { $buffered.Dispose() }
+                              if ($null -ne $h) { $h.Dispose() }
+                              $stream.Dispose()
+                          }
+                      } finally { $response.Dispose() }
+                  } finally { $request.Dispose() }
+              }
+              throw [System.InvalidOperationException]::new('Redirect gate refused')
+          }
+
+          function VerifyPublisherSidecar([byte[]] $Body) {
+              Require ($Body.Length -eq 376)
+              foreach ($b in $Body) {
+                  Require ($b -eq 10 -or $b -eq 13 -or ($b -ge 32 -and $b -le 126))
+              }
+              $text = [System.Text.Encoding]::ASCII.GetString($Body)
+              # Exact v2 row order and single EOF. v1, duplicate or extra rows, and algorithm drift refuse.
+              $pattern = '\Aformat issig-v2\r?\nfile-name "innosetup-6\.7\.1\.exe"\r?\nfile-size (?<n>[1-9][0-9]{0,7})\r?\nfile-hash (?<h>[0-9a-f]{64})\r?\nfile-tag ""\r?\nkey-id (?<k>[0-9a-f]{64})\r?\nsig-r (?<r>[0-9a-f]{64})\r?\nsig-s (?<s>[0-9a-f]{64})\r?\n\z'
+              $regex = [regex]::new($pattern, [System.Text.RegularExpressions.RegexOptions]::CultureInvariant, [TimeSpan]::FromMilliseconds(100))
+              $row = $regex.Match($text)
+              Require ($row.Success -and (Same $row.Groups['k'].Value $keyID) -and
+                       (Same $row.Groups['h'].Value $wrapperSHA))
+              [long]$size = [long]::Parse($row.Groups['n'].Value, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture)
+              Require ($size -gt 0 -and $size -le $wrapperMax)
+
+              [byte[]]$x = [Convert]::FromHexString($keyX)
+              [byte[]]$y = [Convert]::FromHexString($keyY)
+              [byte[]]$point = $x + $y
+              Require (Same ([Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($point)).ToLowerInvariant()) $keyID)
+              $q = [System.Security.Cryptography.ECPoint]::new()
+              $q.X = $x
+              $q.Y = $y
+              $params = [System.Security.Cryptography.ECParameters]::new()
+              $params.Q = $q
+              $params.Curve = [System.Security.Cryptography.ECCurve]::CreateFromOid([System.Security.Cryptography.Oid]::new('1.2.840.10045.3.1.7'))
+              [byte[]]$r = [Convert]::FromHexString($row.Groups['r'].Value)
+              [byte[]]$s = [Convert]::FromHexString($row.Groups['s'].Value)
+              [byte[]]$signature = $r + $s
+              [byte[]]$filename = [System.Text.Encoding]::UTF8.GetBytes($wrapperName)
+              [byte[]]$wrapperHash = [Convert]::FromHexString($wrapperSHA)
+              $signedBytes = [System.IO.MemoryStream]::new()
+              try {
+                  # JR Software cfdf4892:ISSigFunc.pas:99-121, ECDSA.pas:348-405.
+                  $writer = [System.IO.BinaryWriter]::new($signedBytes, [System.Text.Encoding]::UTF8, $true)
+                  try {
+                      $writer.Write([uint32]$filename.Length)
+                      $writer.Write($filename, 0, $filename.Length)
+                      $writer.Write([uint32]0)    # Exact empty file tag.
+                      $writer.Write([long]$size)
+                      $writer.Write($wrapperHash, 0, $wrapperHash.Length)
+                      $writer.Flush()
+                  } finally { $writer.Dispose() }
+                  [byte[]]$messageHash = [System.Security.Cryptography.SHA256]::HashData($signedBytes.ToArray())
+                  $ecdsa = [System.Security.Cryptography.ECDsa]::Create($params)
+                  try {
+                      Require ($ecdsa.VerifyHash($messageHash, $signature, [System.Security.Cryptography.DSASignatureFormat]::IeeeP1363FixedFieldConcatenation))
+                  } finally { $ecdsa.Dispose() }
+              } finally { $signedBytes.Dispose() }
+              return [int]$size
+          }
+
+          $stage = 'identity'
+          try {
+              $pins = @{
+                  GITHUB_REPOSITORY = 'colombianh/test'; GITHUB_REPOSITORY_ID = '1501192751'
+                  NOT_PRIVATE = 'false'; GITHUB_SERVER_URL = 'https://github.com'
+                  GITHUB_EVENT_NAME = 'workflow_dispatch'; GITHUB_REF = 'refs/heads/main'; GITHUB_RUN_ATTEMPT = '1'
+                  GITHUB_WORKFLOW_REF = 'colombianh/test/.github/workflows/inno-wrapper-issig-verify.yml@refs/heads/main'
+                  RUNNER_ENVIRONMENT = 'github-hosted'; RUNNER_OS = 'Windows'; RUNNER_ARCH = 'X64'
+                  ImageOS = 'win25-vs2026'; ImageVersion = '20261213.340.1'
+              }
+              foreach ($k in $pins.Keys) { Require (Same ([Environment]::GetEnvironmentVariable($k)) $pins[$k]) }
+              Require ($env:REVIEWED_SHA_PIN -cmatch '\A[0-9a-f]{40}\z' -and
+                  (Same $env:GITHUB_SHA $env:REVIEWED_SHA_PIN) -and (Same $env:GITHUB_WORKFLOW_SHA $env:REVIEWED_SHA_PIN))
+              $kernel = [Environment]::OSVersion.Version
+              $ubr = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR -ErrorAction Stop
+              Require ([Environment]::Is64BitProcess -and
+                  [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -eq [System.Runtime.InteropServices.Architecture]::X64 -and
+                  $kernel.Major -eq 10 -and $kernel.Minor -eq 0 -and $kernel.Build -eq 26100 -and
+                  $ubr -is [int] -and $ubr -eq 34034 -and
+                  (Same ($PSVersionTable.PSVersion.ToString()) '7.6.11') -and
+                  (Same ([Environment]::Version.ToString(3)) '10.0.16') -and
+                  [string]::Equals([Environment]::ProcessPath, 'C:\Program Files\PowerShell\7\pwsh.exe', [System.StringComparison]::OrdinalIgnoreCase))
+
+              $stage = 'bounded-client'
+              $budget = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(90))
+              try {
+                  $handler = [System.Net.Http.SocketsHttpHandler]::new()
+                  $handler.AllowAutoRedirect = $false
+                  $handler.UseCookies = $false
+                  $handler.UseProxy = $false
+                  $handler.Credentials = $null
+                  $handler.PreAuthenticate = $false
+                  $handler.AutomaticDecompression = [System.Net.DecompressionMethods]::None
+                  $handler.MaxResponseHeadersLength = 32
+                  $handler.MaxConnectionsPerServer = 1
+                  $handler.PooledConnectionLifetime = [TimeSpan]::Zero
+                  $handler.MaxResponseDrainSize = 0
+                  $handler.ResponseDrainTimeout = [TimeSpan]::FromMilliseconds(1)
+                  $handler.SslOptions.EnabledSslProtocols = [System.Security.Authentication.SslProtocols]::Tls12 -bor [System.Security.Authentication.SslProtocols]::Tls13
+                  try {
+                      $client = [System.Net.Http.HttpClient]::new($handler, $false)
+                      try {
+                          $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
+                          $stage = 'immutable-sidecar-bytes'
+                          $sigTime = [System.Threading.CancellationTokenSource]::CreateLinkedTokenSource($budget.Token, [System.Threading.CancellationToken]::None)
+                          try {
+                              $sigTime.CancelAfter([TimeSpan]::FromSeconds(22))
+                              $received = ReceivePinnedAsset $client $sigName 376 $sigSHA $true $sigTime.Token
+                          } finally { $sigTime.Dispose() }
+                          $stage = 'publisher-issig'
+                          [int]$wrapperSize = VerifyPublisherSidecar $received.Bytes
+                          $budget.Token.ThrowIfCancellationRequested()
+                          $stage = 'immutable-wrapper-bytes'
+                          $bodyTime = [System.Threading.CancellationTokenSource]::CreateLinkedTokenSource($budget.Token, [System.Threading.CancellationToken]::None)
+                          try {
+                              $bodyTime.CancelAfter([TimeSpan]::FromSeconds(52))
+                              $wrapper = ReceivePinnedAsset $client $wrapperName $wrapperSize $wrapperSHA $false $bodyTime.Token
+                          } finally { $bodyTime.Dispose() }
+                      } finally { $client.Dispose() }
+                  } finally { $handler.Dispose() }
+                  $budget.Token.ThrowIfCancellationRequested()
+              } finally { $budget.Dispose() }
+              $stage = 'verified-receipt'
+              [Console]::WriteLine(('WRAPPER_ISSIG_VERIFIED_NOT_EXECUTED file={0} bytes={1} sha256={2} publisher-key={3}' -f $wrapperName, $wrapper.Length, $wrapperSHA, $keyID))
+          } catch {
+              [Console]::Error.WriteLine(('HOLD: {0}' -f $stage))
+              exit 1
+          }
