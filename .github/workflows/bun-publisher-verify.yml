@@ -1,0 +1,220 @@
+name: Bun 1.4.5 Windows x64 publisher bytes only
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_workflow_sha:
+        description: Exactly the independently reviewed 40-hex workflow commit
+        required: true
+        type: string
+permissions: {}
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'colombianh/test' &&
+      github.repository_id == '1501192751' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify signed publisher manifest and Windows archive bytes (no extract)
+        working-directory: /tmp
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.repository_id }}
+          NOT_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+          SERVER: ${{ github.server_url }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUNNER_OS_PIN: ${{ runner.os }}
+          RUNNER_ARCH_PIN: ${{ runner.arch }}
+          WORKFLOW_REF_PIN: ${{ github.workflow_ref }}
+          WORKFLOW_SHA_PIN: ${{ github.workflow_sha }}
+          HEAD_SHA_PIN: ${{ github.sha }}
+          REVIEWED_SHA_PIN: ${{ inputs.reviewed_workflow_sha }}
+        run: |
+          /usr/bin/python3.12 -I -B - <<'PY'
+          # Only embedded code executes. No checkout, token, install, unzip, or upload.
+          # Trust the named GitHub-hosted image and its stock distro tools.
+          import base64
+          from contextlib import closing
+          import hashlib
+          import http.client
+          import os
+          from pathlib import Path
+          import re
+          import signal
+          import ssl
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from urllib.parse import urlsplit
+          
+          PINS = {
+              "REPO": "colombianh/test", "REPO_ID": "1501192751", "NOT_PRIVATE": "false",
+              "SERVER": "https://github.com", "EVENT": "workflow_dispatch", "REF": "refs/heads/main",
+              "RUN_ATTEMPT": "1", "RUNNER_OS_PIN": "Linux", "RUNNER_ARCH_PIN": "X64",
+              "WORKFLOW_REF_PIN": "colombianh/test/.github/workflows/bun-publisher-verify.yml@refs/heads/main",
+              "RUNNER_ENVIRONMENT": "github-hosted",
+              "ImageOS": "ubuntu24", "ImageVersion": "20261129.29.1",
+          }
+          ASSETS = {
+              "SHASUMS256.txt.asc": (3709, "2091113b267a5a7d5c9859820e91425d37418855f65886d25a785dea27774976"),
+              "bun-windows-x64.zip": (54437990, "815ab45ec7f549abf87e6869584b506eab088e24225683957b7e150b47d6de30"),
+          }
+          # OpenPGP public packet bytes from Bun a7733435:dockerhub/debian/Dockerfile:38–64.
+          PUBLIC_KEY = "mDMEY9GQFhYJKwYBBAHaRw8BAQdAkppAqaXl0RkROz6NfdvlwYd2UuUVfHLk2NNYIzEdnT+0GVJvYm9idW4gPHJvYm9idW5Ab3Zlbi5zaD6IkwQTFgoAOxYhBPPcwIqFcsB0mz4YiI6rTUCnsitZBQJj0ZAWAhsDBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4HAheAAAoJEI6rTUCnsitZ96UBAMvwCLD6Ud1RZkpvvnGUU+idHt2hcNmYU2d0XxDIHQ0rAQCA9VFOtjZefQkfhDzgIgnEEdSFXaMiyY+D+LP8awNMCrg4BGPRkBYSCisGAQQBl1UBBQEBB0BpfePYSOEx8PihYkNXjlK5YT89CGHjEK5etleaB9i6OwMBCAeIeAQYFgoAIBYhBPPcwIqFcsB0mz4YiI6rTUCnsitZBQJj0ZAWAhsMAAoJEI6rTUCnsitZvhAA/j4SQxOCLheRG86A2181WAP4qLS1qxSw+fCf28DgiPfbAQCL0kcel+M9qbRIlMnwn6TwlQgN9w1qqlSnA9CbKXT9Aw=="
+          KEY_SHA = "4b059d03abd9b1273a921d6ab815330630c603ee95dbf002968e16c6dc0b8d6e"
+          PRIMARY = b"F3DCC08A8572C0749B3E18888EAB4D40A7B22B59"
+          
+          def require(ok):
+              if not ok:
+                  raise ValueError
+          
+          def must_use_root_program(path):
+              info = os.lstat(path)
+              require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and
+                      not (info.st_mode & 0o022) and bool(info.st_mode & stat.S_IXUSR))
+          
+          def capped_fetch(directory, name, deadline, tls):
+              count_pin, digest_pin = ASSETS[name]
+              digest = hashlib.sha256()
+              origin = "github.com"
+              route = "/oven-sh/bun/releases/download/bun-v1.4.5/" + name
+              for hop in range(2):
+                  remain = deadline - time.monotonic()
+                  require(remain > 0)
+                  with closing(http.client.HTTPSConnection(origin, timeout=min(12, remain), context=tls)) as connection:
+                      connection.request("GET", route, headers={"Accept-Encoding": "identity", "User-Agent": "Bun-Publisher-Bytes-Audit"})
+                      with connection.getresponse() as response:
+                          if response.status in (301, 302, 303, 307, 308):
+                              location = response.headers.get_all("Location") or []
+                              require(hop == 0 and len(location) == 1 and 0 < len(location[0]) < 4096)
+                              require(re.fullmatch(r"[\x21-\x7e]+", location[0]) is not None)
+                              parsed = urlsplit(location[0])
+                              require(parsed.scheme == "https" and parsed.netloc == "release-assets.githubusercontent.com" and
+                                      parsed.path.startswith("/github-production-release-asset/357728969/") and not parsed.fragment)
+                              origin = parsed.netloc
+                              route = parsed.path + ("?" + parsed.query if parsed.query else "")
+                              continue
+                          require(response.status == 200)
+                          require((response.headers.get_all("Content-Encoding") or []) in ([], ["identity"]))
+                          lengths = response.headers.get_all("Content-Length") or []
+                          require(not lengths or lengths == [str(count_pin)])
+                          count = 0
+                          with (directory / name).open("xb") as output:
+                              while True:
+                                  require(time.monotonic() < deadline)
+                                  limited = response.read1(min(65536, count_pin + 1 - count))
+                                  if not limited:
+                                      break
+                                  count += len(limited)
+                                  require(count <= count_pin)
+                                  digest.update(limited)
+                                  output.write(limited)
+                          require(time.monotonic() < deadline)
+                          require(count == count_pin and digest.hexdigest() == digest_pin)
+                          return
+              raise ValueError
+          
+          def signed_zip_hash(verified):
+              require(0 < len(verified) < ASSETS["SHASUMS256.txt.asc"][0])
+              verified = verified.replace(b"\r\n", b"\n")
+              rows = {}
+              for row in verified.removesuffix(b"\n").split(b"\n"):
+                  match = re.fullmatch(rb"([0-9a-f]{64}) [ *]([A-Za-z0-9_.-]+)", row)
+                  require(match is not None)
+                  digest, name = match.groups()
+                  require(name not in rows)
+                  rows[name] = digest
+              return rows.get(b"bun-windows-x64.zip", b"")
+          
+          def exact_signer(status):
+              require(len(status) <= 16384)
+              rows = [line.split() for line in status.splitlines()]
+              require(all(len(row) >= 2 and row[0] == b"[GNUPG:]" for row in rows))
+              bad = {b"BADSIG", b"ERRSIG", b"NO_PUBKEY", b"EXPSIG", b"EXPKEYSIG", b"REVKEYSIG",
+                     b"KEYEXPIRED", b"KEYREVOKED", b"SIGEXPIRED", b"NODATA", b"FAILURE", b"ERROR"}
+              require(not any(row[1] in bad for row in rows))
+              require(sum(row[1] == b"NEWSIG" for row in rows) == 1 and sum(row[1] == b"GOODSIG" for row in rows) == 1)
+              valid = [row for row in rows if row[1] == b"VALIDSIG"]
+              require(len(valid) == 1 and len(valid[0]) == 12)
+              require(re.fullmatch(rb"[0-9A-F]{40}", valid[0][2]) is not None and
+                      valid[0][9] in {b"8", b"9", b"10"} and valid[0][10] == b"01" and valid[0][11] == PRIMARY)
+          
+          def timeout_handler(_signum, _frame):
+              raise TimeoutError
+          
+          stage = "identity"
+          try:
+              require(all(os.environ.get(key) == value for key, value in PINS.items()))
+              digest = os.environ.get("REVIEWED_SHA_PIN", "")
+              require(re.fullmatch("[0-9a-f]{40}", digest) is not None and
+                      digest == os.environ.get("HEAD_SHA_PIN") == os.environ.get("WORKFLOW_SHA_PIN"))
+              host = os.uname()
+              require(host.sysname == "Linux" and host.machine == "x86_64" and
+                      host.release in {"7.0.0-1020-azure", "7.0.0-1018-aws"})
+              require(sys.version_info[:3] == (3, 12, 3) and os.geteuid() != 0)
+              os.umask(0o077)
+              signal.signal(signal.SIGALRM, timeout_handler)
+              signal.alarm(95)
+              deadline = time.monotonic() + 90
+              env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"}
+              stage = "stock-verifier"
+              for binary in ("/usr/bin/python3.12", "/usr/bin/dpkg-query", "/usr/bin/gpgv"):
+                  must_use_root_program(binary)
+              check = subprocess.run(
+                  ["/usr/bin/dpkg-query", "-W", "-f=${Status}\t${Version}\t${Architecture}\n", "gpgv"],
+                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                  timeout=5, check=True, env=env,
+              )
+              require(check.stdout == b"install ok installed\t2.4.4-2ubuntu17.6\tamd64\n")
+              info = subprocess.run(
+                  ["/usr/bin/gpgv", "--version"], stdin=subprocess.DEVNULL,
+                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True, env=env,
+              )
+              require(info.stdout.splitlines()[0] == b"gpgv (GnuPG) 2.4.4")
+              with tempfile.TemporaryDirectory(prefix="bun-publisher-", dir="/tmp") as owned:
+                  directory = Path(owned)
+                  stage = "publisher-key"
+                  raw = base64.b64decode(PUBLIC_KEY, validate=True)
+                  require(len(raw) == 409 and hashlib.sha256(raw).hexdigest() == KEY_SHA)
+                  keyring = directory / "publisher.gpg"
+                  with keyring.open("xb") as key_file:
+                      key_file.write(raw)
+                  stage = "clearsigned-asset"
+                  tls = ssl.create_default_context(cafile="/etc/ssl/certs/ca-certificates.crt")
+                  tls.minimum_version = ssl.TLSVersion.TLSv1_2
+                  capped_fetch(directory, "SHASUMS256.txt.asc", min(deadline, time.monotonic() + 23), tls)
+                  stage = "verified-signer"
+                  verified = directory / "manifest.verified"
+                  checked = subprocess.run(
+                      ["/usr/bin/gpgv", "--homedir", str(directory), "--keyring", str(keyring), "--status-fd", "1",
+                       "--output", str(verified), "--", str(directory / "SHASUMS256.txt.asc")],
+                      cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                      env=env, timeout=8, check=True,
+                  )
+                  exact_signer(checked.stdout)
+                  stage = "verified-unique-archive-row"
+                  with verified.open("rb") as handle:
+                      row = signed_zip_hash(handle.read(ASSETS["SHASUMS256.txt.asc"][0] + 1))
+                  require(row == ASSETS["bun-windows-x64.zip"][1].encode("ascii"))
+                  stage = "archive-byte-pin"
+                  capped_fetch(directory, "bun-windows-x64.zip", min(deadline, time.monotonic() + 42), tls)
+                  require(time.monotonic() < deadline)
+                  stage = "disposable-cleanup"
+              require(time.monotonic() < deadline)
+              signal.alarm(0)
+              print("PASS: Bun bun-v1.4.5; publisher signature F3DCC08A8572C0749B3E18888EAB4D40A7B22B59; "
+                    "bun-windows-x64.zip 54437990 bytes SHA256 815ab45ec7f549abf87e6869584b506eab088e24225683957b7e150b47d6de30; "
+                    "ubuntu24 20261129.29.1 x64 gpgv 2.4.4-2ubuntu17.6; archive not opened or executed.")
+          except Exception:
+              signal.alarm(0)
+              print("HOLD: " + stage, file=sys.stderr)
+              sys.exit(1)
+          PY
