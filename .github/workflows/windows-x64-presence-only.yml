@@ -1,0 +1,129 @@
+name: Public Windows x64 presence-only inventory
+'on':
+  workflow_dispatch:
+    inputs:
+      reviewed_workflow_sha:
+        description: Exact independently reviewed published workflow commit SHA
+        required: true
+        type: string
+permissions: {}
+jobs:
+  inventory:
+    # Public standard-runner scope only; the step binds exact strings before probes.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'colombianh/test' && github.repository_id == '1501192751' && toJSON(github.event.repository.private) == 'false' && github.event.repository.visibility == 'public' }}
+    runs-on: windows-2025
+    timeout-minutes: 2
+    steps:
+      - name: Read local runner and presence metadata
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
+        env:
+          APPROVED_REPOSITORY: 'colombianh/test'
+          APPROVED_REPOSITORY_ID: '1501192751'
+          REVIEWED_WORKFLOW_SHA: ${{ inputs.reviewed_workflow_sha }}
+          EVENT_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_IS_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+          EVENT_VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          function Exact([string]$left, [string]$right) {
+            return [string]::Equals($left, $right, [StringComparison]::Ordinal)
+          }
+          $expectedRepo = $env:APPROVED_REPOSITORY
+          $reviewed = $env:REVIEWED_WORKFLOW_SHA
+          $default = $env:EVENT_DEFAULT_BRANCH
+          $expectedRef = 'refs/heads/main'
+          $expectedWorkflowRef = $expectedRepo + '/.github/workflows/windows-x64-presence-only.yml@' + $expectedRef
+          if ($expectedRepo -cnotmatch '\A[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\z' -or
+              $reviewed -cnotmatch '\A[0-9a-f]{40}\z' -or
+              $default -cnotmatch '\A[A-Za-z0-9_.\/-]{1,128}\z' -or
+              -not (Exact $env:GITHUB_SERVER_URL 'https://github.com') -or
+              -not (Exact $env:GITHUB_REPOSITORY $expectedRepo) -or
+              -not (Exact $env:GITHUB_REPOSITORY_ID $env:APPROVED_REPOSITORY_ID) -or
+              -not (Exact $default 'main') -or
+              -not (Exact $env:EVENT_IS_PRIVATE 'false') -or
+              -not (Exact $env:EVENT_VISIBILITY 'public') -or
+              -not (Exact $env:GITHUB_EVENT_NAME 'workflow_dispatch') -or
+              -not (Exact $env:GITHUB_REF $expectedRef) -or
+              -not (Exact $env:GITHUB_WORKFLOW_REF $expectedWorkflowRef) -or
+              -not (Exact $env:GITHUB_WORKFLOW_SHA $reviewed) -or
+              -not (Exact $env:GITHUB_SHA $reviewed) -or
+              -not (Exact $env:RUNNER_ENVIRONMENT 'github-hosted')) {
+            throw 'HOLD: exact public repository, workflow commit, or hosted run binding did not match'
+          }
+          # This binds a reviewed commit, not a one-shot permit. Each dispatch or rerun needs separate approval.
+          function Safe-Name([string]$item) {
+            if ($item -cmatch '\A[A-Za-z0-9.\-]{1,32}\z') { return $item }
+            return 'unavailable'
+          }
+          $machine = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          $process = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+          $kernel = [Environment]::OSVersion.Version
+          $ubr = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR
+          [ordered]@{
+            scope = 'presence-only; not provenance or permission to execute'
+            image_os = (Safe-Name $env:ImageOS)
+            image_version = (Safe-Name $env:ImageVersion)
+            runner_os = (Safe-Name $env:RUNNER_OS)
+            runner_arch = (Safe-Name $env:RUNNER_ARCH)
+            os_arch = $machine
+            process_arch = $process
+            kernel = ('{0}.{1}.{2}.{3}' -f $kernel.Major, $kernel.Minor, $kernel.Build, $ubr)
+          } | ConvertTo-Json -Compress
+          if (-not (Exact $env:RUNNER_OS 'Windows') -or -not (Exact $env:RUNNER_ARCH 'X64') -or
+              -not (Exact $machine 'X64') -or -not (Exact $process 'X64') -or
+              -not (Exact $env:ImageOS 'win25') -or -not (Exact $env:ImageVersion '20261213.363.1') -or
+              $kernel.Major -ne 10 -or $kernel.Minor -ne 0 -or $kernel.Build -ne 26100 -or $ubr -ne 34034) {
+            throw 'HOLD: exact reviewed Windows image differs; no disk or tool paths inspected'
+          }
+          $workspaceDrive = if ($env:GITHUB_WORKSPACE -cmatch '\A([CD]):\\') { $Matches[1] } else { '' }
+          if ($workspaceDrive -eq '') { throw 'HOLD: workspace volume is not a reviewed local drive' }
+          foreach ($drive in (@('C', $workspaceDrive) | Select-Object -Unique)) {
+            $disk = [IO.DriveInfo]::new($drive + ':\')
+            if (-not $disk.IsReady -or $disk.DriveType -ne [IO.DriveType]::Fixed) {
+              throw 'HOLD: intended volume is not ready and fixed'
+            }
+            [ordered]@{
+              volume = $drive
+              format = (Safe-Name $disk.DriveFormat)
+              available_bytes = $disk.AvailableFreeSpace
+            } | ConvertTo-Json -Compress
+          }
+          function Tool-Presence([string]$tool, [string]$file, [string]$expectedVersion) {
+            $prefix = 'C:'
+            $parts = $file.Substring(3).Split('\')
+            for ($part = 0; $part -lt $parts.Length; $part++) {
+              $prefix += '\' + $parts[$part]
+              try {
+                $attr = [IO.File]::GetAttributes($prefix)
+              } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+                return [ordered]@{ tool = $tool; status = 'not_found_at_reviewed_slot' }
+              }
+              $isDirectory = [bool]($attr -band [IO.FileAttributes]::Directory)
+              if (($attr -band [IO.FileAttributes]::ReparsePoint) -or
+                  ($attr -band [IO.FileAttributes]::Device) -or
+                  $isDirectory -ne ($part -lt $parts.Length - 1)) {
+                throw 'HOLD: alias, device or unexpected type at reviewed local slot'
+              }
+            }
+            $meta = [IO.FileInfo]::new($file)
+            if ($meta.Length -le 0 -or $meta.Length -gt 268435456) {
+              throw 'HOLD: tool metadata size outside reviewed bounds'
+            }
+            $resource = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+            $seen = if ([string]::IsNullOrEmpty($resource.FileVersion)) { 'unavailable' } else {
+              '{0}.{1}.{2}' -f $resource.FileMajorPart, $resource.FileMinorPart, $resource.FileBuildPart
+            }
+            return [ordered]@{
+              tool = $tool
+              status = 'present_at_reviewed_slot'
+              bytes = $meta.Length
+              version_resource = $seen
+              reported_version_matches = (Exact $seen $expectedVersion)
+            }
+          }
+          $bun = Tool-Presence 'Bun' 'C:\hostedtoolcache\windows\bun\1.4.5\x64\bun.exe' '1.4.5'
+          $iscc = Tool-Presence 'ISCC' 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' '6.7.1'
+          $bun | ConvertTo-Json -Compress
+          $iscc | ConvertTo-Json -Compress
+          Write-Output 'OBSERVED_ONLY: no checkout, tool execution, signature verification, or readiness assertion'
