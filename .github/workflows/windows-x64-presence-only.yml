@@ -11,7 +11,7 @@ jobs:
   inventory:
     # Public standard-runner scope only; the step binds exact strings before probes.
     if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'colombianh/test' && github.repository_id == '1501192751' && toJSON(github.event.repository.private) == 'false' && github.event.repository.visibility == 'public' }}
-    runs-on: windows-2025
+    runs-on: windows-2025-vs2026
     timeout-minutes: 2
     steps:
       - name: Read local runner and presence metadata
@@ -72,7 +72,7 @@ jobs:
           } | ConvertTo-Json -Compress
           if (-not (Exact $env:RUNNER_OS 'Windows') -or -not (Exact $env:RUNNER_ARCH 'X64') -or
               -not (Exact $machine 'X64') -or -not (Exact $process 'X64') -or
-              -not (Exact $env:ImageOS 'win25') -or -not (Exact $env:ImageVersion '20261213.363.1') -or
+              -not (Exact $env:ImageOS 'win25-vs2026') -or -not (Exact $env:ImageVersion '20261213.340.1') -or
               $kernel.Major -ne 10 -or $kernel.Minor -ne 0 -or $kernel.Build -ne 26100 -or $ubr -ne 34034) {
             throw 'HOLD: exact reviewed Windows image differs; no disk or tool paths inspected'
           }
