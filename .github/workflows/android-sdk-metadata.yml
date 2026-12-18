@@ -1,0 +1,82 @@
+name: Android SDK official metadata verification
+'on':
+  workflow_dispatch:
+    inputs:
+      reviewed_workflow_sha:
+        required: true
+        type: string
+permissions: {}
+jobs:
+  metadata:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'colombianh/test' &&
+      github.repository_id == '1501192751' &&
+      github.ref == 'refs/heads/main' &&
+      toJSON(github.event.repository.private) == 'false' &&
+      github.workflow_sha == inputs.reviewed_workflow_sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Read pinned Android package metadata from Google
+        shell: bash
+        run: |
+          /usr/bin/timeout -k 2s 35s /usr/bin/python3 -I -S -B - <<'PY'
+          import hashlib, re, sys, urllib.request, xml.etree.ElementTree as ET
+
+          pins = (
+              ("repository2-3.xml", "{http://schemas.android.com/sdk/android/repo/repository2/03}sdk-repository", 2097152, (
+                  ("emulator", ("37", "3", "10"), "emulator-linux_x64-16970787.zip", "350068887", "5f7314368fc6c05c937f6991bb4106214dc389e7"),
+                  ("platform-tools", ("37", "0", "3"), "platform-tools_r37.0.3-linux.zip", "9571024", "e1579b288a7ae4e9bc28dedec6a154d78b3c04ed"),
+              )),
+              ("sys-img/google_apis/sys-img2-1.xml", "{http://schemas.android.com/sdk/android/repo/sys-img2/01}sdk-sys-img", 524288, (
+                  ("system-images;android-34;google_apis;x86_64", ("14",), "x86_64-34_r14.zip", "1563721130", "e0f6c9a0691aa27bd597d0deb1bcfdc943ac8ca7"),
+              )),
+          )
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *unused):
+                  raise ValueError("redirect_forbidden")
+
+          def only(entries, reason):
+              if len(entries) != 1:
+                  raise ValueError(reason)
+              return entries[0]
+
+          def require(ok, reason):
+              if not ok:
+                  raise ValueError(reason)
+
+          opener = urllib.request.build_opener(NoRedirect())
+          for feed, tag, cap, expected in pins:
+              try:
+                  url = "https://dl.google.com/android/repository/" + feed
+                  req = urllib.request.Request(url, method="GET", headers={"Accept-Encoding": "identity"})
+                  with opener.open(req, timeout=8) as res:
+                      require(res.status == 200 and res.geturl() == url, "not_canonical_response")
+                      require(res.headers.get("Content-Encoding", "identity").lower() == "identity", "content_encoding")
+                      data = res.read(cap + 1)
+                  require(0 < len(data) <= cap, "feed_size")
+                  raw = data.decode("utf-8", "strict")
+                  require("\x00" not in raw and not re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", raw, re.I), "unsafe_xml")
+                  root = ET.fromstring(raw)
+                  require(root.tag == tag, "root_schema")
+                  license_row = only([x for x in root.findall("license") if x.get("id") == "android-sdk-license"], "license")
+                  require(len(license_row) == 0 and bool(license_row.text and license_row.text.strip()), "license_shape")
+                  for key, revision, filename, size, digest in expected:
+                      pkg = only([x for x in root.findall("remotePackage") if x.get("path") == key and any(y.get("ref") == "channel-0" for y in x.findall("channelRef"))], "stable_package")
+                      r = only(pkg.findall("revision"), "revision_missing")
+                      require(tuple((x.text or "").strip() for x in r) == revision, "revision_drift")
+                      require(pkg.get("obsolete", "false") == "false", "obsolete")
+                      require(only(pkg.findall("uses-license"), "license_ref_missing").get("ref") == "android-sdk-license", "license_ref")
+                      arc = only([x for x in pkg.findall("archives/archive/complete") if x.findtext("url") == filename], "archive_selection")
+                      checksum = only(arc.findall("checksum"), "checksum")
+                      require(arc.findtext("size") == size and (checksum.text or "").strip() == digest and checksum.get("type", "sha1") == "sha1", "archive_pin_drift")
+                      print(f"ANDROID_SDK_PIN_MATCH archive={filename} bytes={size} sha1={digest}", flush=True)
+                  print(f"ANDROID_SDK_FEED_VERIFIED feed={feed} bytes={len(data)} sha256={hashlib.sha256(data).hexdigest()} license_sha256={hashlib.sha256(license_row.text.encode()).hexdigest()}", flush=True)
+              except Exception as exc:
+                  reason = str(exc) if type(exc) is ValueError and re.fullmatch(r"[a-z_]+", str(exc)) else type(exc).__name__
+                  print(f"HOLD_ANDROID_SDK_METADATA feed={feed} reason={reason}", flush=True)
+                  sys.exit(1)
+          print("ANDROID_SDK_METADATA_PASS archives_downloaded=false license_accepted=false emulator_booted=false", flush=True)
+          PY
