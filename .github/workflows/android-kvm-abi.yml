@@ -1,0 +1,55 @@
+name: Android KVM ABI preflight
+'on':
+  workflow_dispatch:
+    inputs:
+      reviewed_workflow_sha:
+        required: true
+        type: string
+permissions: {}
+jobs:
+  kvm-abi:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'colombianh/test' &&
+      github.repository_id == '1501192751' &&
+      github.ref == 'refs/heads/main' &&
+      toJSON(github.event.repository.private) == 'false' &&
+      github.workflow_sha == inputs.reviewed_workflow_sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Read stock Linux KVM API version
+        shell: bash
+        run: |
+          /usr/bin/python3 -I -S -B - <<'PY'
+          import errno, fcntl, os, platform, re, stat, sys
+
+          def hold(reason):
+              print(f"HOLD_ANDROID_KVM {reason}", flush=True)
+              raise SystemExit(1)
+
+          if (sys.platform != "linux" or platform.machine() != "x86_64"
+                  or os.getuid() == 0 or os.getuid() != os.geteuid()):
+              hold("wrong_platform_or_uid")
+          image_os = os.environ.get("ImageOS", "")
+          image_version = os.environ.get("ImageVersion", "")
+          if image_os != "ubuntu24" or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", image_version):
+              hold("unidentified_runner_image")
+          print(f"ANDROID_KVM_RUNNER {image_os}:{image_version} architecture=x86_64", flush=True)
+          stage = "open"
+          try:
+              fd = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+              try:
+                  if not stat.S_ISCHR(os.fstat(fd).st_mode):
+                      hold("not_character_device")
+                  stage = "read_abi"
+                  version = fcntl.ioctl(fd, 0xAE00, 0)
+              finally:
+                  os.close(fd)
+          except OSError as exc:
+              kind = errno.errorcode.get(exc.errno, "UNKNOWN")
+              hold(f"{stage} error={kind}")
+          if version != 12:
+              hold("wrong_abi_version")
+          print("ANDROID_KVM_ABI_PASS rw_open=true api=12 vm_created=false emulator_booted=false", flush=True)
+          PY
