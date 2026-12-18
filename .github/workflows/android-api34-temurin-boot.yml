@@ -1,0 +1,668 @@
+name: Android API 34 stock boot (source-free)
+'on':
+  workflow_dispatch:
+    inputs:
+      reviewed_workflow_sha:
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: public-android-api34-stock-only
+  cancel-in-progress: false
+jobs:
+  boot:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'colombianh/test' &&
+      github.repository_id == '1501192751' &&
+      github.ref == 'refs/heads/main' &&
+      toJSON(github.event.repository.private) == 'false' &&
+      github.workflow_sha == inputs.reviewed_workflow_sha &&
+      github.actor == 'colombianh' &&
+      github.triggering_actor == 'colombianh' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify SDK pins and boot one isolated stock guest
+        shell: bash
+        run: |
+          [[ "${ImageOS:-}" == ubuntu24 && "${ImageVersion:-}" == 20261129.29.1 ]] || { printf '%s\n' '{"hold":"runner_image_drift"}'; exit 1; }
+          [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${RUNNER_OS:-}" == Linux && "${RUNNER_ARCH:-}" == X64 ]] || { printf '%s\n' '{"hold":"runner_or_arch"}'; exit 1; }
+          umask 077
+          scratch=$(/usr/bin/mktemp -d /var/tmp/lf-a14.XXXXXXXX)
+          /usr/bin/cat >"$scratch/runner.py" <<'PY'
+          import errno, fcntl, hashlib, json, os, pathlib, platform, re, shutil
+          import signal, socket, stat, subprocess, sys, time, urllib.request, zipfile
+
+          P = pathlib.Path
+          BIN = "/usr/bin/"
+          ACL = "user::rw-\ngroup::rw-\nother::---"
+          E = {"PATH":"/usr/bin:/bin", "LANG":"C", "LC_ALL":"C"}
+          IMG = "system-images;android-34;google_apis;x86_64"
+          AVD = "lf-api34-stock"
+          BASE = "https://dl.google.com/android/repository/"
+          PINS = (
+           ("commandlinetools-linux-15859902_latest.zip","cmdline-tools","cmdline-tools/15859902",0,209715200,None,"4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583"),
+           ("emulator-linux_x64-16970787.zip","emulator","emulator",350068887,350068887,"5f7314368fc6c05c937f6991bb4106214dc389e7",None),
+           ("platform-tools_r37.0.3-linux.zip","platform-tools","platform-tools",9571024,9571024,"e1579b288a7ae4e9bc28dedec6a154d78b3c04ed","214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1"),
+           ("sys-img/google_apis/x86_64-34_r14.zip","x86_64",IMG.replace(";","/"),1563721130,1563721130,"e0f6c9a0691aa27bd597d0deb1bcfdc943ac8ca7",None),
+          )
+          class Hold(Exception):
+              pass
+
+          def need(ok, reason):
+              if not ok:
+                  raise Hold(reason)
+
+          def halt(sig, frame):
+              raise Hold("interrupted_or_deadline")
+
+          def run(argv, limit=8, text=True, check=True, data=None, env=None):
+              return subprocess.run(argv, input=data, stdin=subprocess.DEVNULL if data is None else None,
+                                    timeout=limit, text=text, check=check, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, env=E if env is None else env)
+
+          def root(*argv, limit=8):
+              return run([BIN+"sudo","-n","--",*argv], limit)
+
+          def emit(**fields):
+              print(json.dumps(fields,sort_keys=True,separators=(",",":")),flush=True)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  raise Hold("archive_redirect")
+
+          JDK_NAME="OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz"
+          JDK_URL="https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/"+JDK_NAME
+          JDK_SIZE=193630735
+          JDK_SHA="0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4"
+          JDK_SHA512="2de43ad22069096cb7d3dfa57d5b42f26e22f36e723e28cf68b262c03fbc3c910252951c99562fbeffc708ed1534a94561ad574c0a4ded7c74728a0a91e5bbe8"
+          JDK_SIG_SHA="40ac93892c4b8c529de614298cd72508d9450490461ffc3e57ce1bb47743066f"
+          JDK_PRIMARY="3B04D753C9050D9A5D343F39843C48A565F8F04B"
+          JDK_KEY_URL="https://packages.adoptium.net/artifactory/api/gpg/key/public"
+
+
+          class OnePublicAssetRedirect(urllib.request.HTTPRedirectHandler):
+              def __init__(self, origin):
+                  super().__init__()
+                  self.origin=origin
+                  self.used=False
+
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  from urllib.parse import urlsplit
+                  u=urlsplit(newurl)
+                  need(not self.used and req.full_url==self.origin and code in (302,303,307,308)
+                       and u.scheme=="https" and u.netloc=="release-assets.githubusercontent.com"
+                       and u.path.startswith("/github-production-release-asset/") and not u.fragment,
+                       "jdk_release_redirect")
+                  self.used=True
+                  return urllib.request.Request(newurl,headers={"Accept-Encoding":"identity"},method="GET")
+
+
+          def get_jdk_input(url, out, cap, exact=0, sha256=None, sha512=None, release=False):
+              redirects=OnePublicAssetRedirect(url) if release else NoRedirect()
+              opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),redirects)
+              request=urllib.request.Request(url,headers={"Accept-Encoding":"identity"})
+              h,h512,total=hashlib.sha256(),hashlib.sha512(),0
+              with opener.open(request,timeout=15) as reply, out.open("xb") as f:
+                  need(reply.status==200 and (reply.geturl()==url or (release and redirects.used))
+                       and reply.headers.get("Content-Encoding","identity")=="identity","jdk_http")
+                  while (b:=reply.read(1024**2)):
+                      total+=len(b)
+                      need(total<=cap,"jdk_input_byte_cap")
+                      h.update(b); h512.update(b); f.write(b)
+              need(total>0 and (not exact or total==exact) and (not sha256 or h.hexdigest()==sha256)
+                   and (not sha512 or h512.hexdigest()==sha512),"jdk_input_pins")
+
+
+          def verify_java(w):
+              key=w/"adoptium.asc"; sig=w/"jdk.sig"; jar=w/"jdk.tar.gz"
+              get_jdk_input(JDK_KEY_URL,key,65536)
+              get_jdk_input(JDK_URL+".sig",sig,310,310,JDK_SIG_SHA,release=True)
+              get_jdk_input(JDK_URL,jar,JDK_SIZE,JDK_SIZE,JDK_SHA,JDK_SHA512,release=True)
+              k=w/"gnupg"; k.mkdir(mode=0o700)
+              cmd=[BIN+"gpg","--no-options","--homedir",str(k),"--batch","--no-tty","--no-auto-key-retrieve","--no-autostart"]
+              def gpg(*a):
+                  return run(cmd+list(a),limit=25).stdout.splitlines()
+              fields=[line.split(":") for line in gpg("--with-colons","--import-options","show-only",
+                                                   "--dry-run","--import",str(key))]
+              pub=0; primary=[]; awaiting=False
+              for f in fields:
+                  if f[0] in ("sec","ssb"):
+                      raise Hold("unexpected_secret_pgp_packets")
+                  if f[0]=="pub":
+                      pub+=1; awaiting=True
+                  if f[0]=="fpr" and awaiting:
+                      need(len(f)>9,"jdk_key_fingerprint_shape")
+                      primary.append(f[9]); awaiting=False
+              need(pub==1 and primary==[JDK_PRIMARY],"jdk_signer_identity")
+              gpg("--import",str(key))
+              status=[line.split() for line in gpg("--status-fd","1","--verify",str(sig),str(jar))]
+              flagged={"BADSIG","ERRSIG","EXPSIG","EXPKEYSIG","REVKEYSIG","KEYEXPIRED","SIGEXPIRED",
+                       "NO_PUBKEY","NODATA","FAILURE","BADARMOR"}
+              need(not any(len(s)>1 and s[0]=="[GNUPG:]" and s[1] in flagged for s in status),
+                   "jdk_signature_status")
+              valid=[s for s in status if len(s)>=11 and s[:2]==["[GNUPG:]","VALIDSIG"]]
+              need(len(valid)==1 and (valid[0][11] if len(valid[0])==12 else
+                   valid[0][2] if len(valid[0])==11 else "")==JDK_PRIMARY
+                   and valid[0][9] in ("8","9","10"),"jdk_signature_fingerprint_or_algorithm")
+              emit(jdk_release="17.0.21.1+2",jdk_bytes=JDK_SIZE,jdk_sha256=JDK_SHA,
+                   jdk_sig_sha256=JDK_SIG_SHA,jdk_signer_primary=JDK_PRIMARY)
+
+
+          JAVA_SEAL=r'''
+          import hashlib,json,os,pathlib,re,stat,sys,tarfile
+          P=pathlib.Path
+          os.umask(0o077)
+          w=P(sys.argv[1]); jail=P(sys.argv[2]); expected=json.loads(sys.argv[3]); uid=int(sys.argv[4])
+          name="jdk-17.0.21.1+2"
+          h256="0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4"
+          h512="2de43ad22069096cb7d3dfa57d5b42f26e22f36e723e28cf68b262c03fbc3c910252951c99562fbeffc708ed1534a94561ad574c0a4ded7c74728a0a91e5bbe8"
+          size=193630735
+          def need(ok):
+              if not ok:
+                  raise SystemExit(41)
+          def ident(st):
+              return [st.st_dev,st.st_ino,st.st_uid,st.st_gid]
+          need(os.geteuid()==0 and uid>0 and re.fullmatch(r"/var/tmp/lf-a14\.[A-Za-z0-9]{8}",str(w))
+               and re.fullmatch(r"/var/tmp/lf-jail\.[A-Za-z0-9]{8}",str(jail)))
+          j=os.lstat(jail)
+          need(ident(j)==expected and stat.S_ISDIR(j.st_mode) and j.st_uid==0 and not j.st_mode&0o022)
+          target=jail/"java"
+          t=os.lstat(target)
+          need(stat.S_ISDIR(t.st_mode) and t.st_uid==0 and not t.st_mode&0o022 and not any(target.iterdir()))
+          wd=os.open(str(w),os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+          try:
+              ws=os.fstat(wd)
+              need(ws.st_uid==uid and stat.S_IMODE(ws.st_mode)==0o700)
+              fd=os.open("jdk.tar.gz",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=wd)
+              archive=jail/"jdk.sealed.tar.gz"
+              with os.fdopen(fd,"rb") as src,archive.open("xb") as dst:
+                  ss=os.fstat(src.fileno())
+                  need(stat.S_ISREG(ss.st_mode) and ss.st_uid==uid and ss.st_nlink==1
+                       and not ss.st_mode&0o022 and ss.st_size==size)
+                  a,b,total=hashlib.sha256(),hashlib.sha512(),0
+                  while (data:=src.read(1024**2)):
+                      total+=len(data); need(total<=size)
+                      a.update(data); b.update(data); dst.write(data)
+              need(total==size and a.hexdigest()==h256 and b.hexdigest()==h512)
+          finally:
+              os.close(wd)
+          try:
+              tables={}; folded=set(); aliases={}; total=0
+              with tarfile.open(archive,"r:gz") as tar:
+                  for m in tar:
+                      parts=m.name.rstrip("/").split("/")
+                      need(len(tables)<20000 and len(m.name)<=512 and parts[0]==name
+                           and all(re.fullmatch(r"[A-Za-z0-9_.+@ -]+",p) and p not in (".","..") for p in parts)
+                           and not m.issparse() and m.type in (tarfile.REGTYPE,tarfile.AREGTYPE,
+                                                               tarfile.DIRTYPE,tarfile.SYMTYPE)
+                           and not m.mode&0o7000 and (len(parts)>1 or m.isdir()))
+                      key="/".join(parts[1:])
+                      need(key.casefold() not in folded)
+                      folded.add(key.casefold()); tables[key]=m
+                      total+=m.size
+                      need(0<=m.size<=268435456 and total<=734003200 and (m.isfile() or m.size==0))
+                  extra=0
+                  for key,m in tables.items():
+                      p=P(key)
+                      need(all(str(a) not in tables or tables[str(a)].isdir() for a in p.parents))
+                      if m.issym():
+                          # jlink deduplicates equal same-basename legal notices between modules.
+                          notice=re.fullmatch(r"legal/([a-z0-9]+(?:\.[a-z0-9]+)*)/([A-Za-z0-9_.+-]+)",key)
+                          link=re.fullmatch(r"\.\./([a-z0-9]+(?:\.[a-z0-9]+)*)/([A-Za-z0-9_.+-]+)",m.linkname)
+                          need(notice and link and link[1]!=notice[1] and link[2]==notice[2] and len(aliases)<2048)
+                          source="legal/"+link[1]+"/"+link[2]
+                          canonical=tables.get(source)
+                          need(canonical is not None and canonical.isfile() and 0<canonical.size<=1048576
+                               and not canonical.mode&0o133)
+                          for parent in ("legal",str(P(key).parent),str(P(source).parent)):
+                              need(parent in tables and tables[parent].isdir())
+                          extra+=canonical.size
+                          need(extra<=16777216 and total+extra<=734003200)
+                          aliases[key]=source
+                  need(all(k in tables and tables[k].isfile() for k in ("bin/java","release","lib/modules","lib/server/libjvm.so")))
+                  files={}
+                  for key,m in tables.items():
+                      if key in aliases:
+                          continue
+                      dest=target/key
+                      if m.isdir():
+                          dest.mkdir(mode=0o755,parents=True,exist_ok=True)
+                          continue
+                      dest.parent.mkdir(mode=0o755,parents=True,exist_ok=True)
+                      a=hashlib.sha256(); written=0
+                      with tar.extractfile(m) as src,dest.open("xb") as dst:
+                          while (data:=src.read(1024**2)):
+                              written+=len(data); need(written<=m.size)
+                              a.update(data); dst.write(data)
+                      need(written==m.size)
+                      mode=0o555 if key in ("bin/java","lib/jexec","lib/jspawnhelper") else 0o444
+                      os.chmod(dest,mode,follow_symlinks=False)
+                      files[key]=[written,mode,a.hexdigest()]
+                  for key,source in aliases.items():
+                      expected_size,expected_mode,expected_sha=files[source]
+                      need(expected_mode==0o444)
+                      fd=os.open(target/source,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+                      with os.fdopen(fd,"rb") as src:
+                          st=os.fstat(src.fileno())
+                          need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1
+                               and stat.S_IMODE(st.st_mode)==0o444 and st.st_size==expected_size)
+                          data=src.read(expected_size+1)
+                      need(len(data)==expected_size and hashlib.sha256(data).hexdigest()==expected_sha)
+                      with (target/key).open("xb") as dst:
+                          need(dst.write(data)==expected_size)
+                      os.chmod(target/key,0o444,follow_symlinks=False)
+                      files[key]=[expected_size,0o444,expected_sha]
+              elf=(target/"bin/java").open("rb").read(20)
+              need(elf[:6]==b"\x7fELF\x02\x01" and elf[18:20]==b"\x3e\x00")
+              notice=target/"release"
+              need(notice.stat().st_size<16384 and 'JAVA_RUNTIME_VERSION="17.0.21.1+2"' in notice.read_text().splitlines())
+              for child in sorted(target.rglob("*"),key=lambda x:len(x.parts),reverse=True):
+                  if child.is_dir():
+                      child.chmod(0o555)
+              target.chmod(0o555)
+              report=jail/"java-manifest"
+              with report.open("x") as out:
+                  json.dump(files,out,sort_keys=True,separators=(",",":"))
+              report.chmod(0o444)
+          finally:
+              archive.unlink()
+          '''
+
+
+          def acquire(w):
+              signal.alarm(300)
+              need(shutil.disk_usage(w).free >= 10*1024**3,"disk_under_10GiB")
+              verify_java(w)
+              opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+              available=set()
+              for rel, top, dest, exact, cap, sha1, sha256 in PINS:
+                  target=w/"download.zip"
+                  r=urllib.request.Request(BASE+rel, headers={"Accept-Encoding":"identity"})
+                  h1,h2,total=hashlib.sha1(),hashlib.sha256(),0
+                  with opener.open(r,timeout=15) as reply, target.open("xb") as z:
+                      need(reply.status==200 and reply.geturl()==BASE+rel,"archive_http")
+                      need(reply.headers.get("Content-Encoding","identity")=="identity","archive_encoding")
+                      while (blob:=reply.read(1024**2)):
+                          total+=len(blob)
+                          need(total<=cap,"archive_byte_limit")
+                          h1.update(blob); h2.update(blob); z.write(blob)
+                  need(total>0 and (not exact or total==exact) and (not sha1 or h1.hexdigest()==sha1)
+                       and (not sha256 or h2.hexdigest()==sha256),"archive_integrity")
+                  emit(archive=P(rel).name,bytes=total,sha256=h2.hexdigest(),verified=True)
+                  with zipfile.ZipFile(target) as z:
+                      items=z.infolist()
+                      need(len(items)<=20000 and sum(i.file_size for i in items)+3*1024**3
+                           <=shutil.disk_usage(w).free,"extract_disk_or_count")
+                      need(sum(i.file_size for i in items)<=8*1024**3,"extract_byte_limit")
+                      files={}
+                      for member in items:
+                          name=member.filename.rstrip("/")
+                          parts=name.split("/")
+                          mode=member.external_attr>>16
+                          need(parts[0]==top and not any(x in ("",".","..") for x in parts)
+                               and all(re.fullmatch(r"[A-Za-z0-9_.+@ ,()\[\]-]+",x) for x in parts)
+                               and "\\" not in name and not member.flag_bits&1
+                               and stat.S_IFMT(mode) in (0,stat.S_IFREG,stat.S_IFDIR)
+                               and (not stat.S_IFMT(mode)==stat.S_IFDIR or member.is_dir())
+                               and (len(parts)>1 or member.is_dir()),"unsafe_zip_member")
+                          path=P(dest,*parts[1:])
+                          key=str(path).casefold()
+                          need(key not in available,"zip_duplicate_path")
+                          available.add(key)
+                          files[path]=(member,mode)
+                      for path,(member,mode) in files.items():
+                          destpath=w/"sdk"/path
+                          if member.is_dir():
+                              destpath.mkdir(parents=True,exist_ok=True)
+                              continue
+                          destpath.parent.mkdir(parents=True,exist_ok=True)
+                          with z.open(member) as src,destpath.open("xb") as out:
+                              shutil.copyfileobj(src,out,1024**2)
+                          destpath.chmod(0o755 if mode&0o111 else 0o644)
+                  target.unlink()
+              observed={}
+              for path in sorted((w/"sdk").rglob("*")):
+                  need(not path.is_symlink(),"sdk_link")
+                  if path.is_file():
+                      with path.open("rb") as f:
+                          observed[str(path.relative_to(w/"sdk"))]=[path.stat().st_size,
+                              stat.S_IMODE(path.stat().st_mode),hashlib.file_digest(f,"sha256").hexdigest()]
+              raw=json.dumps(observed,sort_keys=True,separators=(",",":")).encode()
+              (w/"sdk-manifest").write_bytes(raw)
+              signal.alarm(0)
+              emit(manifest_sha256=hashlib.sha256(raw).hexdigest(),files=len(observed))
+
+          def identity(dev):
+              return [dev.st_dev,dev.st_ino,dev.st_rdev,dev.st_uid,dev.st_gid,stat.S_IMODE(dev.st_mode)]
+
+          def kvm(expected, allow):
+              try:
+                  fd=os.open("/dev/kvm",os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+              except OSError as exc:
+                  need(not allow and exc.errno==errno.EACCES,"kvm_open_errno_"+str(exc.errno))
+                  return False
+              try:
+                  need(identity(os.fstat(fd))==expected,"kvm_identity")
+                  if allow:
+                      need(fcntl.ioctl(fd,0xAE00,0)==12,"kvm_api_version")
+              finally:
+                  os.close(fd)
+              return True
+
+          def acl():
+              return run([BIN+"getfacl","-cpn","--","/dev/kvm"]).stdout.strip()
+
+          def observe(ns_ref, expected, nonce):
+              w=P("/work")
+              need(os.getuid()>0 and os.getuid()==os.geteuid() and os.getpid()==1,"uid_or_pid_scope")
+              need(os.readlink("/proc/self/ns/net")!=ns_ref,"shared_network_namespace")
+              need(socket.if_nameindex()==[(1,"lo")],"network_interface_not_loopback_only")
+              with open("/proc/self/status") as info:
+                  caps=dict(line.rstrip().split(":",1) for line in info if ":" in line)
+              need(int(caps["CapEff"],16)==0 and caps["NoNewPrivs"].strip()=="1","privilege_drop")
+              need(not P("/run/dbus/system_bus_socket").exists() and not P("/run/systemd/private").exists()
+                   and not list(P("/home").iterdir()) and not list(P("/root").iterdir())
+                   and not list(P("/usr/lib/jvm").iterdir()),"host_or_ambient_java_surface")
+              kvm(expected,True)
+              java=P("/java")
+              need(bool(os.statvfs(java).f_flag&os.ST_RDONLY),"jdk_not_read_only")
+              jm=P("/meta/java-manifest")
+              need(jm.is_file() and jm.stat().st_uid==0 and not jm.stat().st_mode&0o022
+                   and jm.stat().st_size<=2*1024**2,"jdk_manifest_identity")
+              jmanifest=json.loads(jm.read_bytes())
+              jpaths=set()
+              for node in java.rglob("*"):
+                  st=node.lstat()
+                  need(st.st_uid==0 and not st.st_mode&0o022 and
+                       (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)),"jdk_bind_tree_custody")
+                  if stat.S_ISREG(st.st_mode):
+                      rel=str(node.relative_to(java)); jpaths.add(rel)
+                      with node.open("rb") as fh:
+                          need(jmanifest.get(rel)==[st.st_size,stat.S_IMODE(st.st_mode),
+                               hashlib.file_digest(fh,"sha256").hexdigest()],"jdk_bind_blob")
+              need(jpaths==set(jmanifest) and all(k in jpaths for k in
+                   ("bin/java","release","lib/modules","lib/server/libjvm.so")),"jdk_bind_manifest")
+              s=P("/sdk")
+              manifest=json.loads(P("/meta/sdk-manifest").read_bytes())
+              for entry,v in manifest.items():
+                  f=s/entry
+                  need(f.is_file() and not f.is_symlink() and f.stat().st_size==v[0]
+                       and stat.S_IMODE(f.stat().st_mode)==v[1],"sdk_manifest_shape")
+                  with f.open("rb") as h:
+                      need(hashlib.file_digest(h,"sha256").hexdigest()==v[2],"sdk_manifest_blob")
+              need({str(f.relative_to(s)) for f in s.rglob("*") if f.is_file()}==set(manifest),"sdk_extra_file")
+              for folder,expected_props in (("emulator",{"Pkg.Revision":"37.3.10"}),
+                      ("platform-tools",{"Pkg.Revision":"37.0.3"}),
+                      (IMG.replace(";","/"),{"Pkg.Revision":"14","AndroidVersion.ApiLevel":"34",
+                                           "SystemImage.Abi":"x86_64","SystemImage.TagId":"google_apis"})):
+                  props=s/folder/"source.properties"
+                  need(props.is_file() and props.stat().st_size<=16384,"missing_local_package_metadata")
+                  for key,value in expected_props.items():
+                      got=[v.strip() for line in props.read_text().splitlines()
+                           for k,sep,v in [line.partition("=")] if sep and k.strip()==key]
+                      need(got==[value],"local_package_metadata_mismatch")
+              home=w/"home"; tmp=P("/tmp"); avds=home/"avd"
+              for dest in (home,avds):
+                  dest.mkdir(mode=0o700,exist_ok=False)
+              env={**E,"HOME":str(home),"TMPDIR":str(tmp),"ANDROID_HOME":str(s),"ANDROID_SDK_ROOT":str(s),
+                   "ANDROID_USER_HOME":str(home),"ANDROID_AVD_HOME":str(avds),"JAVA_HOME":"/java",
+                   "XDG_RUNTIME_DIR":str(tmp)}
+              adb=str(s/"platform-tools/adb"); em=str(s/"emulator/emulator")
+              avdm=str(s/"cmdline-tools/15859902/bin/avdmanager")
+              for path in (adb,em,avdm,"/java/bin/java"):
+                  need(os.access(path,os.X_OK),"missing_vendor_entry")
+              try:
+                  run([avdm,"create","avd","-n",AVD,"-k",IMG],30,data="no\n",env=env)
+              except (subprocess.SubprocessError,OSError):
+                  raise Hold("avdmanager_local_metadata_or_runtime") from None
+              pointer=(avds/(AVD+".ini")).read_text()
+              conf=(avds/(AVD+".avd")/"config.ini").read_text()
+              def values(text,key):
+                  return [v.strip() for line in text.splitlines() for k,sep,v in [line.partition("=")]
+                          if sep and k.strip()==key]
+              sysdir=values(conf,"image.sysdir.1")
+              need(values(pointer,"path")==[str(avds/(AVD+".avd"))] and len(sysdir)==1
+                   and (s/sysdir[0]).resolve()==s/IMG.replace(";","/"),"avd_image_binding")
+              nofds=subprocess.DEVNULL
+              ctl=[adb,"-H","127.0.0.1","-P","5037"]
+              server=subprocess.Popen([adb,"-L","tcp:127.0.0.1:5037","server","nodaemon"],
+                                      env=env,stdin=nofds,stdout=nofds,stderr=nofds,close_fds=True)
+              emulator=None
+              def q(*args):
+                  return run(ctl+list(args),4,env=env).stdout.strip()
+              try:
+                  for _ in range(10):
+                      need(server.poll() is None,"adb_server_exit")
+                      try:
+                          with socket.create_connection(("127.0.0.1",5037),.3):
+                              break
+                      except OSError:
+                          time.sleep(.2)
+                  else:
+                      raise Hold("adb_listener")
+                  need(q("devices").splitlines()==["List of devices attached"],"unexpected_adb_target")
+                  start=time.monotonic()
+                  emulator=subprocess.Popen([em,"-avd",AVD,"-port","5554","-accel","on","-gpu","software",
+                      "-no-window","-no-audio","-no-boot-anim","-no-snapshot","-camera-front","none","-camera-back","none"],
+                      env=env,stdin=nofds,stdout=nofds,stderr=nofds,close_fds=True)
+                  live=False
+                  while time.monotonic()-start<420:
+                      need(emulator.poll() is None,"emulator_exit_"+str(emulator.returncode))
+                      need(server.poll() is None,"adb_server_exit_"+str(server.returncode))
+                      try:
+                          rows=q("devices").splitlines()
+                          if len(rows)>1 and not re.fullmatch(r"emulator-5554\s+(device|offline)",rows[1]):
+                              raise Hold("unexpected_adb_target")
+                          need(len(rows)<=2,"additional_adb_target")
+                          if rows==["List of devices attached","emulator-5554\tdevice"] and \
+                             q("-s","emulator-5554","shell","getprop","sys.boot_completed")=="1":
+                              live=True
+                              break
+                      except subprocess.SubprocessError:
+                          pass
+                      time.sleep(1)
+                  need(live,"boot_timeout")
+                  serial=["-s","emulator-5554"]
+                  need(q(*serial,"emu","avd","name").splitlines() in ([AVD],[AVD,"OK"]),"adb_avd_binding")
+                  need(q(*serial,"shell","getprop","ro.build.version.sdk")=="34"
+                       and q(*serial,"shell","getprop","ro.product.cpu.abi")=="x86_64","guest_api_or_abi")
+                  need(re.fullmatch(r"package:/[A-Za-z0-9_./-]+/framework-res\.apk",
+                                    q(*serial,"shell","pm","path","android")),"package_manager")
+                  seen=False
+                  for proc in P("/proc").iterdir():
+                      if not proc.name.isdigit():
+                          continue
+                      try:
+                          target=os.readlink(proc/"exe")
+                          if not re.fullmatch(r"/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64(?:-headless)?",target):
+                              continue
+                          for d in (proc/"fd").iterdir():
+                              try:
+                                  seen|=os.readlink(d) in ("anon_inode:kvm-vm","anon_inode:[kvm-vm]")
+                              except OSError:
+                                  continue
+                      except OSError:
+                          continue
+                  need(seen,"kvm_vm_fd_not_proven")
+                  with (w/"boot-receipt").open("x") as receipt:
+                      receipt.write(json.dumps(dict(nonce=nonce,boot=True,api=34,abi="x86_64",
+                          elapsed_ms=round(1000*(time.monotonic()-start)))))
+              finally:
+                  for child in (emulator,server):
+                      if child and child.poll() is None:
+                          child.terminate()
+                          try: child.wait(timeout=4)
+                          except subprocess.TimeoutExpired: child.kill(); child.wait(timeout=3)
+
+          def outer(w):
+              need(platform.machine()=="x86_64" and os.getuid()==os.geteuid()>0,"runner_identity")
+              for prog in ("sudo","getfacl","setfacl","systemctl","systemd-run","unshare","setpriv","python3","gpg"):
+                  f=P(BIN+prog).resolve()
+                  need(f.is_file() and f.stat().st_uid==0 and not f.stat().st_mode&0o022,"missing_trusted_"+prog)
+              x=os.lstat("/dev/kvm")
+              need(stat.S_ISCHR(x.st_mode) and (os.major(x.st_rdev),os.minor(x.st_rdev))==(10,232)
+                   and x.st_uid==0 and stat.S_IMODE(x.st_mode)==0o660 and acl()==ACL,"kvm_baseline")
+              dev=identity(x)
+              need(not kvm(dev,False),"stock_kvm_access_unexpected_for_pinned_image")
+              acquire(w)
+              (w/"state").mkdir(mode=0o700)
+              (w/"tmp").mkdir(mode=0o700)
+              jail=None; jail_id=None; proc=None; grant=False; drained=False; populated=False
+              seal_unsettled=False
+              need(re.fullmatch(r"/var/tmp/lf-a14\.[A-Za-z0-9]+",str(w)) and w.is_dir() and not w.is_symlink(),
+                   "scratch_identity")
+              unit="lf-a14-"+w.name.split(".")[-1]+".service"
+              cg=P("/sys/fs/cgroup/system.slice")/unit/"cgroup.events"
+              u=str(os.getuid()); g=str(os.getgid())
+              new_acl=f"user::rw-\nuser:{u}:rw-\ngroup::rw-\nmask::rw-\nother::---"
+              rc=1
+              try:
+                  candidate=root(BIN+"mktemp","-d","/var/tmp/lf-jail.XXXXXXXX").stdout.strip()
+                  need(re.fullmatch(r"/var/tmp/lf-jail\.[A-Za-z0-9]{8}",candidate),"jail_path")
+                  st=os.lstat(candidate)
+                  need(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and stat.S_IMODE(st.st_mode)==0o700,
+                       "jail_initial_identity")
+                  jail,jail_id=candidate,(st.st_dev,st.st_ino,st.st_uid,st.st_gid)
+                  root(BIN+"chmod","0755",jail)
+                  dirs=("usr","java","sdk","work","proc","dev","sys","run","tmp","home","root","etc","meta")
+                  root(BIN+"mkdir","-m","0755",*[jail+"/"+d for d in dirs])
+                  for name,body in (("passwd",f"android:x:{u}:{g}:Android:/work/home:/bin/false\n"),
+                                    ("group",f"android:x:{g}:\n"),
+                                    ("nsswitch.conf","passwd: files\ngroup: files\nhosts: files\n"),
+                                    ("hosts","127.0.0.1 localhost\n::1 localhost\n")):
+                      run([BIN+"sudo","-n","--",BIN+"tee",jail+"/etc/"+name],data=body)
+                  for d in ("bin","lib","lib64"):
+                      root(BIN+"ln","-s","usr/"+d,jail+"/"+d)
+                  seal_unsettled=True
+                  try:
+                      root(BIN+"python3","-I","-S","-B","-c",JAVA_SEAL,str(w),jail,json.dumps(jail_id),u,limit=45)
+                  except (subprocess.SubprocessError,OSError):
+                      raise Hold("jdk_immutable_seal") from None
+                  seal_unsettled=False
+                  (w/"jdk.tar.gz").unlink()
+                  jm=P(jail)/"java-manifest"
+                  need(jm.is_file() and not jm.is_symlink() and jm.stat().st_uid==0
+                       and not jm.stat().st_mode&0o022 and jm.stat().st_size<=2*1024**2,"jdk_seal_receipt")
+                  emit(jdk_manifest_sha256=hashlib.sha256(jm.read_bytes()).hexdigest(),jdk_root_owned=True)
+                  need(identity(os.lstat("/dev/kvm"))==dev and acl()==ACL,"acl_changed_before_grant")
+                  grant=True
+                  root(BIN+"setfacl","--no-mask","-m",f"u:{u}:rw-,m::rw-","--","/dev/kvm")
+                  need(identity(os.lstat("/dev/kvm"))==dev and acl()==new_acl,"acl_readback")
+                  cmd=[BIN+"sudo","-n","--",BIN+"systemd-run","--quiet","--wait","--unit="+unit,"--slice=system.slice"]
+                  for prop in ("Type=exec","RuntimeMaxSec=515","TimeoutStopSec=10","KillMode=control-group",
+                               "PrivateNetwork=yes","PrivateDevices=yes","DevicePolicy=closed","DeviceAllow=/dev/kvm rw",
+                               "NoNewPrivileges=yes","MountAPIVFS=no","ProtectSystem=strict","StandardInput=null",
+                               "StandardOutput=null","StandardError=null","RootDirectory="+jail,
+                               "BindReadOnlyPaths=/usr "+jail+"/java:/java "+str(w/"sdk")+":/sdk "+
+                               str(w/"runner.py")+":/meta/runner.py "+str(w/"sdk-manifest")+":/meta/sdk-manifest "+
+                               str(jm)+":/meta/java-manifest","TemporaryFileSystem=/usr/lib/jvm:ro",
+                               "BindPaths=/dev/kvm "+str(w/"state")+":/work "+str(w/"tmp")+":/tmp",
+                               "ReadWritePaths=/work /tmp"):
+                      cmd+=["--property="+prop]
+                  cmd += [BIN+"unshare","--mount","--ipc","--pid","--fork","--kill-child","--mount-proc",
+                          BIN+"setpriv","--reuid="+u,"--regid="+g,"--clear-groups","--no-new-privs",
+                          "--bounding-set=-all","--inh-caps=-all","--ambient-caps=-all",
+                          BIN+"env","-i","PATH=/usr/bin:/bin","LC_ALL=C","LANG=C",
+                          BIN+"python3","-I","-S","-B","/meta/runner.py","inner",
+                          os.readlink("/proc/self/ns/net"),json.dumps(dev),unit]
+                  proc=subprocess.Popen(cmd,env=E,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                  start=time.monotonic()
+                  while proc.poll() is None and time.monotonic()-start<525:
+                      try: populated|="populated 1" in cg.read_text().splitlines()
+                      except FileNotFoundError: pass
+                      time.sleep(.2)
+                  need(proc.poll() is not None and populated,"private_unit_or_cgroup_unverified")
+                  rc=proc.returncode
+              finally:
+                  signal.signal(signal.SIGTERM,signal.SIG_IGN)
+                  signal.signal(signal.SIGINT,signal.SIG_IGN)
+                  if proc is not None:
+                      start_settled=proc.poll() is not None and populated
+                      try:
+                          root(BIN+"systemctl","stop",unit,limit=13)
+                      except (subprocess.SubprocessError,OSError):
+                          start_settled=False
+                      if proc.poll() is None:
+                          start_settled=False
+                          try:
+                              proc.kill(); proc.wait(timeout=4)
+                          except (subprocess.SubprocessError,OSError):
+                              pass
+                          try:
+                              root(BIN+"systemctl","stop",unit,limit=13)
+                          except (subprocess.SubprocessError,OSError):
+                              pass
+                      if start_settled:
+                          try:
+                              status=root(BIN+"systemctl","show",unit,"-p","ActiveState","--value").stdout.strip()
+                              try:
+                                  empty="populated 0" in cg.read_text().splitlines()
+                              except FileNotFoundError:
+                                  empty=True
+                              drained=status in ("inactive","failed") and empty
+                          except (subprocess.SubprocessError,OSError):
+                              drained=False
+                  else:
+                      drained=not seal_unsettled
+                  if seal_unsettled:
+                      emit(sealer_exit_verified=False,staging_custody="disposable_runner_only")
+                  if grant:
+                      need(identity(os.lstat("/dev/kvm"))==dev,"kvm_changed_before_restore")
+                      current=acl()
+                      need(current in (ACL,new_acl),"concurrent_acl_no_clobber")
+                      if current==new_acl:
+                          root(BIN+"setfacl","--set","u::rw-,g::rw-,o::---","--","/dev/kvm")
+                      need(identity(os.lstat("/dev/kvm"))==dev and acl()==ACL,"acl_restore_mismatch")
+                      need(not kvm(dev,False),"kvm_access_still_granted")
+                      emit(acl_restored=True,unit_drained=drained)
+                  if jail and drained:
+                      st=os.lstat(jail)
+                      need(stat.S_ISDIR(st.st_mode) and (st.st_dev,st.st_ino,st.st_uid,st.st_gid)==jail_id
+                           and not st.st_mode&0o022,"jail_changed_before_cleanup")
+                      root(BIN+"rm","-rf","--one-file-system","--",jail)
+                      need(not os.path.lexists(jail),"jail_cleanup")
+              need(drained and rc==0,"boot_unit_failed_or_unclean")
+              receipt=w/"state/boot-receipt"
+              need(receipt.is_file() and not receipt.is_symlink() and receipt.stat().st_size<=512,"boot_receipt_shape")
+              boot=json.loads(receipt.read_bytes())
+              need(boot.get("nonce")==unit and boot.get("boot") is True and boot.get("api")==34
+                   and boot.get("abi")=="x86_64" and type(boot.get("elapsed_ms")) is int,"receipt_mismatch")
+              emit(boot=True,managed_runner="ubuntu-24.04:20261129.29.1",elapsed_ms=boot["elapsed_ms"],
+                   api=34,abi="x86_64",app_installed=False,acl_restored=True,cgroup_drained=True)
+
+          signal.signal(signal.SIGINT,halt)
+          signal.signal(signal.SIGTERM,halt)
+          signal.signal(signal.SIGALRM,halt)
+          try:
+              if sys.argv[1]=="inner":
+                  try:
+                      observe(sys.argv[2],json.loads(sys.argv[3]),sys.argv[4])
+                  except Exception as exc:
+                      reason=str(exc) if isinstance(exc,Hold) else type(exc).__name__
+                      P("/work/unit-hold").open("x").write(reason)
+                      raise
+              else:
+                  outer(P(sys.argv[2]))
+          except Exception as exc:
+              reason=str(exc) if isinstance(exc,Hold) else type(exc).__name__
+              if sys.argv[1]!="inner":
+                  hold=P(sys.argv[2])/"state/unit-hold"
+                  if hold.is_file() and not hold.is_symlink() and hold.stat().st_size<=100:
+                      inner=hold.read_text()[:100]
+                      if re.fullmatch(r"[A-Za-z0-9_-]+",inner):
+                          emit(inner_hold=inner)
+              emit(hold=reason)
+              raise SystemExit(1) from None
+          PY
+          if /usr/bin/env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C /usr/bin/python3 -I -S -B "$scratch/runner.py" outer "$scratch"; then
+            [[ "$scratch" =~ ^/var/tmp/lf-a14\.[A-Za-z0-9]+$ && -d "$scratch" && ! -L "$scratch" ]]
+            /usr/bin/rm -rf --one-file-system -- "$scratch"
+            [[ ! -e "$scratch" ]]
+            printf '%s\n' '{"owned_scratch_removed":true}'
+          else
+            printf '%s\n' '{"failure_scratch_custody":"disposable GitHub runner only; no artifact upload"}'
+            exit 1
+          fi
