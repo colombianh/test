@@ -1,5 +1,5 @@
-# Disarmed discovery-only review. Exact public invented toy, no build or tests.
-name: Invented Xcode 27 destination discovery only
+# Disarmed local review. Generic macOS build-only for the already-public invented fixture.
+name: Invented Xcode 27 generic macOS build only
 "on":
   workflow_dispatch:
     inputs:
@@ -16,7 +16,7 @@ jobs:
       github.repository_id == '1501192751' &&
       github.event.repository.private == false &&
       github.event.repository.visibility == 'public' &&
-      github.ref == 'refs/heads/review/xcode27-invented-discovery-layout' &&
+      github.ref == 'refs/heads/review/xcode27-invented-generic-macos-build' &&
       github.actor == 'colombianh' &&
       inputs.approved_commit == github.sha
     runs-on: xcode-27
@@ -24,7 +24,7 @@ jobs:
     env:
       APPROVED_COMMIT: ${{ inputs.approved_commit }}
     steps:
-      - name: Observe one invented scheme's destinations only
+      - name: Build one invented test bundle and inspect metadata without running tests
         shell: bash
         run: |
           set -euo pipefail
@@ -54,30 +54,35 @@ jobs:
              $(/usr/bin/stat -f %u "$temp_physical") == "$uid" ]] || hold temp-root-identity
           (( (8#$temp_mode & 0022) == 0 )) || hold temp-root-mode
           temp_id=$(/usr/bin/stat -f '%d:%i' "$temp_physical") || hold temp-root-stat
-          scratch=$(/usr/bin/mktemp -d "$temp_physical/selection-discovery.XXXXXXXX")
+          scratch=$(/usr/bin/mktemp -d "$temp_physical/selection-build.XXXXXXXX")
           scratch_id=$(/usr/bin/stat -f '%d:%i' "$scratch") || hold scratch-stat
           listing_status=not-observed
           listing_termination=not-observed
-          listing_structure=na
-          listing_layout=na
           process_cleanup=no-child
           preserve_scratch=0
           outcome=not-assessed
+          dialect=na
+          image=na
+          metadata=na
+          finish() {
+            printf 'TOY_GENERIC_MACOS_BUILD_ONLY build_command_exit=%s termination=%s outcome=%s metadata_format=%s test_executable_sha256=%s metadata_sha256=%s context=generic-macos-debug-pinned-sdk process_cleanup=%s scratch_removed=%s\n' "$listing_status" "$listing_termination" "$outcome" "$dialect" "$image" "$metadata" "$process_cleanup" "$1"
+          }
           cleanup() {
             status=$?
             trap - EXIT
             cd / || status=1
             if [[ "$preserve_scratch" == 1 ]]; then
-              printf 'TOY_DESTINATION_DISCOVERY_ONLY showdestinations_command_exit=%s termination=%s outcome=%s context=project-scheme-defaults process_cleanup=unverified scratch_removed=0 structure=%s layout=%s\n' "$listing_status" "$listing_termination" "$outcome" "$listing_structure" "$listing_layout"
+              process_cleanup=unverified
+              finish 0
               exit 1
             fi
             case "$scratch" in
-              "$temp_physical"/selection-discovery.????????)
+              "$temp_physical"/selection-build.????????)
                 if [[ -d "$scratch" && ! -L "$scratch" &&
                       $(/usr/bin/stat -f '%d:%i' "$temp_physical") == "$temp_id" &&
                       $(/usr/bin/stat -f '%d:%i' "$scratch") == "$scratch_id" ]] &&
                    /bin/rm -rf -- "$scratch" && [[ ! -e "$scratch" && ! -L "$scratch" ]]; then
-                  printf 'TOY_DESTINATION_DISCOVERY_ONLY showdestinations_command_exit=%s termination=%s outcome=%s context=project-scheme-defaults process_cleanup=%s scratch_removed=1 structure=%s layout=%s\n' "$listing_status" "$listing_termination" "$outcome" "$process_cleanup" "$listing_structure" "$listing_layout"
+                  finish 1
                 else
                   hold scratch-removal-unverified
                 fi ;;
@@ -507,328 +512,271 @@ jobs:
           [[ $(/usr/bin/shasum -a 256 "ToySelection.xcodeproj/project.pbxproj" | /usr/bin/cut -d " " -f 1) == 2b411f2a7b4fb60d30d67ef2ee564fbcf5dd5b850bf68c94dad8c49c7e3161a1 ]] || hold inputs
           [[ $(/usr/bin/shasum -a 256 "ToySelection.xcodeproj/xcshareddata/xcschemes/ToySelection.xcscheme" | /usr/bin/cut -d " " -f 1) == 87ae0ad35a2516b65278cfcf132a425e1f9d3df5b3a223a56b2385071cf4f9ef ]] || hold inputs
           [[ $(/usr/bin/shasum -a 256 "ToyTests.swift" | /usr/bin/cut -d " " -f 1) == 87807f510754b80046a549117d034ad538055ad236bb1b4de556c13f9503f86c ]] || hold inputs
-          /bin/cat > 'toy_destination_gate.py' <<'TOY_DISCOVERY_LAYOUT_V6'
-          """Invented scheme: one bounded parent pipe; publish enums and status only."""
-          import errno
+          /bin/cat > 'generic_macos_build.py' <<'TOY_GENERIC_BUILD_RUNNER_V1'
+          """Disarmed, invented project metadata only. No test, subprocess, or bundle execution."""
+          from hashlib import sha256
           import os
+          import plistlib
           import re
-          import selectors
-          import signal
+          import stat
           import sys
-          import time
           
-          CAP = 65536
-          AVAILABLE = b'Available destinations for the "ToySelection" scheme:'
-          INELIGIBLE = b'Ineligible destinations for the "ToySelection" scheme:'
-          ROW_KEYS = {b"platform", b"arch", b"variant", b"id", b"name"}
-          CONCRETE_ID = re.compile(rb"(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{16}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
-          GENERIC_ID = b"dvtdevice-DVTMacOSDevicePlaceholder-macos:placeholder"
-          
-          
-          def available_row(line):
-              if not (line.startswith(b"{") and line.endswith(b"}") and 2 < len(line) <= 1024):
-                  return None
-              fields = {}
-              for field in line[1:-1].split(b","):
-                  key, colon, value = field.strip(b" \t").partition(b":")
-                  value = value.strip(b" \t")
-                  if not colon or key not in ROW_KEYS or key in fields or not re.fullmatch(rb"[A-Za-z0-9 :.-]{1,80}", value):
-                      return None
-                  fields[key] = value
-              if fields.get(b"platform") != b"macOS":
-                  return None
-              arch = fields.get(b"arch")
-              if arch is None:
-                  if (set(fields) <= {b"platform", b"name", b"id"} and fields.get(b"name") == b"Any Mac" and
-                          fields.get(b"id", GENERIC_ID) == GENERIC_ID):
-                      return ("generic", False)
-                  return None
-              if arch not in (b"arm64", b"x86_64") or not CONCRETE_ID.fullmatch(fields.get(b"id", b"")) or b"name" not in fields:
-                  return None
-              standard = fields[b"name"] == b"My Mac" and fields.get(b"variant", b"macOS") == b"macOS"
-              return (arch.decode("ascii"), standard)
+          CAP = 131072
+          META = "__xctestrun_metadata__"
+          V2 = "TestConfigurations"
+          TARGET = "ToyTests"
+          CASE = "ToySelectionTests/testContextualMembers"
+          BUNDLE = "__TESTROOT__/Debug/ToySelection.xctest"
+          APPLE_XCTEST = "/Applications/Xcode_27.3_Release_Candidate.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest"
+          APPLE_XCTEST_PLACEHOLDER = "__PLATFORMS__/MacOSX.platform/Developer/Library/Xcode/Agents/xctest"
+          EXPECTED_PRODUCTS = {
+              "__TESTROOT__/Debug/ToySelection.xctest",
+              "__TESTROOT__/Debug/libToyBridge.a",
+              "__TESTROOT__/Debug/libToyEnums.a",
+          }
           
           
-          def ineligible_row(line):
-              # Deliberately narrow single-line format: valid tuple, unique known keys,
-              # real row locator and one nonempty, final reason without field delimiters.
-              if not (line.startswith(b"{") and line.endswith(b"}") and 2 < len(line) <= 2048):
-                  return False
-              fields = {}
-              parts = line[1:-1].split(b",")
-              for at, field in enumerate(parts):
-                  key, sep, value = field.strip(b" \t").partition(b":")
-                  value = value.strip(b" \t")
-                  if not sep or key in fields:
-                      return False
-                  if key == b"error":
-                      if at != len(parts) - 1 or not re.fullmatch(rb"[ -~]{1,512}", value) or b"{" in value or b"}" in value:
-                          return False
-                  elif key == b"OS":
-                      if not re.fullmatch(rb"[A-Za-z0-9 .-]{1,40}", value):
-                          return False
-                  elif key in ROW_KEYS:
-                      if not re.fullmatch(rb"[A-Za-z0-9 :._-]{1,80}", value):
-                          return False
-                  else:
-                      return False
-                  fields[key] = value
-              return b"platform" in fields and b"error" in fields and (b"id" in fields or b"name" in fields)
+          class Refused(ValueError):
+              pass
+          
+          
+          class UniqueDict(dict):
+              def __setitem__(self, key, value):
+                  require(type(key) is str and key not in self, "duplicate-key")
+                  super().__setitem__(key, value)
+          
+          
+          def require(condition, gate):
+              if not condition:
+                  raise Refused(gate)
+          
+          
+          def shape(node, required, optional=(), gate="schema"):
+              require(isinstance(node, dict), gate)
+              actual = set(node)
+              required, optional = set(required), set(optional)
+              require(required <= actual <= required | optional, gate)
+          
+          
+          def name(value):
+              return type(value) is str and re.fullmatch(r"[ -~]{1,80}", value) is not None
+          
+          
+          def version(meta, want):
+              shape(meta, {"FormatVersion"}, gate="format-version")
+              v = meta["FormatVersion"]
+              require(type(v) is int and v == want, "format-version")
+          
+          
+          def extract(doc):
+              require(isinstance(doc, dict), "root")
+              if V2 in doc:
+                  shape(doc, {META, V2}, {"TestPlan", "CodeCoverageBuildableInfos"}, "v2-root")
+                  version(doc[META], 2)
+                  if "TestPlan" in doc:
+                      plan = doc["TestPlan"]
+                      shape(plan, {"Name"}, {"IsDefault"}, "v2-test-plan")
+                      require(name(plan["Name"]) and type(plan.get("IsDefault", True)) is bool, "v2-test-plan")
+                  if "CodeCoverageBuildableInfos" in doc:
+                      require(type(doc["CodeCoverageBuildableInfos"]) is list and not doc["CodeCoverageBuildableInfos"],
+                              "code-coverage")
+                  confs = doc[V2]
+                  require(type(confs) is list and len(confs) == 1, "v2-config-count")
+                  conf = confs[0]
+                  shape(conf, {"Name", "TestTargets"}, {"IsEnabled"}, "v2-config")
+                  require(name(conf["Name"]) and conf.get("IsEnabled", True) is True, "v2-config")
+                  targets = conf["TestTargets"]
+                  require(type(targets) is list and len(targets) == 1, "v2-target-count")
+                  return "v2", targets[0]
+              shape(doc, {TARGET}, {META}, "legacy-root")
+              if META in doc:
+                  version(doc[META], 1)
+              return "legacy", doc[TARGET]
+          
+          
+          def verify_target(dialect, entry):
+              required = {"TestBundlePath", "TestHostPath", "OnlyTestIdentifiers"}
+              if dialect == "v2":
+                  required.add("BlueprintName")
+              extra = {"BlueprintName", "ProductModuleName", "SkipTestIdentifiers", "DependentProductPaths",
+                       "TestingEnvironmentVariables", "EnvironmentVariables", "CommandLineArguments",
+                       "SystemAttachmentLifetime", "UserAttachmentLifetime", "TestHostBundleIdentifier",
+                       "IsUITestBundle", "IsAppHostedTestBundle", "IsXCTRunnerHostedTestBundle"}
+              shape(entry, required, extra, "test-target")
+              require(entry.get("BlueprintName", TARGET) == TARGET and entry.get("ProductModuleName", TARGET) == TARGET,
+                      "target-name")
+              require(type(entry["TestBundlePath"]) is str and entry["TestBundlePath"] == BUNDLE, "test-bundle")
+              host = entry["TestHostPath"]
+              require(type(host) is str and host in (APPLE_XCTEST, APPLE_XCTEST_PLACEHOLDER), "apple-xctest-host")
+              if "TestHostBundleIdentifier" in entry:
+                  require(name(entry["TestHostBundleIdentifier"]), "opaque-host-bundle-id")
+              for k in ("IsUITestBundle", "IsAppHostedTestBundle", "IsXCTRunnerHostedTestBundle"):
+                  require(entry.get(k, False) is False, "non-app-host")
+              ids = entry["OnlyTestIdentifiers"]
+              require(type(ids) is list and len(ids) == 1 and type(ids[0]) is str and ids[0] == CASE, "selected-identifiers")
+              skipped = entry.get("SkipTestIdentifiers", [])
+              require(type(skipped) is list and len(skipped) == 0, "skip-identifiers")
+              products = entry.get("DependentProductPaths", [])
+              require(type(products) is list and all(type(x) is str and x in EXPECTED_PRODUCTS for x in products)
+                      and len(set(products)) == len(products), "dependent-products")
+              # These parameters are not used: no test invocation exists. Bound known
+              # ordinary generated metadata while failing closed on extra launch fields.
+              for k in ("TestingEnvironmentVariables", "EnvironmentVariables"):
+                  env = entry.get(k, {})
+                  require(isinstance(env, dict) and len(env) <= 24 and all(name(a) and type(b) is str and len(b) <= 1024
+                           for a, b in env.items()), "opaque-environment")
+              args = entry.get("CommandLineArguments", [])
+              require(type(args) is list and len(args) == 0, "no-test-arguments")
+              for k in ("SystemAttachmentLifetime", "UserAttachmentLifetime"):
+                  if k in entry:
+                      require(entry[k] in ("keepAlways", "deleteOnSuccess", "keepNever"), "attachment-shape")
+              return dialect
           
           
           def classify(raw):
-              if type(raw) is not bytes or not 0 < len(raw) <= CAP or not raw.endswith(b"\n") or b"\0" in raw:
-                  return "listing-unavailable"
-              phase = "prefix"
-              arm = []
-              generic = 0
-              ineligible = 0
-              for line in raw.split(b"\n"):
-                  line = line.strip(b" \t\r")
-                  if not line:
-                      continue
-                  if line == AVAILABLE:
-                      if phase != "prefix":
-                          return "listing-shape"
-                      phase = "available"
-                  elif line == INELIGIBLE:
-                      if phase != "available":
-                          return "listing-shape"
-                      phase = "ineligible"
-                  elif line.startswith((b"Available destinations", b"Ineligible destinations")):
-                      return "listing-shape"
-                  elif phase == "available":
-                      row = available_row(line)
-                      if row is None:
-                          return "listing-shape"
-                      if row[0] == "arm64":
-                          arm.append(row[1])
-                      elif row[0] == "generic":
-                          generic += 1
-                          if generic > 1:
-                              return "listing-shape"
-                  elif phase == "ineligible":
-                      if not ineligible_row(line):
-                          return "ineligible-listing-shape"
-                      ineligible += 1
-                  elif line.startswith(b"{"):
-                      return "listing-shape"
-              if phase == "prefix":
-                  return "listing-shape"
-              if phase == "ineligible" and ineligible == 0:
-                  return "ineligible-listing-shape"
-              if len(arm) > 1:
-                  return "ambiguous-arm64"
-              if not arm:
-                  return "no-eligible-arm64"
-              return "eligible-standard-arm64" if arm[0] else "nonstandard-arm64"
+              require(type(raw) is bytes and 0 < len(raw) <= CAP, "input-size")
+              require(raw.startswith(b"bplist00") or raw.startswith(b"<?xml"), "input-header")
+              if raw.startswith(b"<?xml"):
+                  # Standard Apple PUBLIC plist DTD header is allowed as declaration,
+                  # but no custom entity or internal subset.
+                  require(b"<!ENTITY" not in raw and b"[" not in raw.split(b"<plist", 1)[0], "xml-entities")
+              try:
+                  doc = plistlib.loads(raw, dict_type=UniqueDict)
+              except Refused:
+                  raise
+              except (plistlib.InvalidFileException, ValueError, TypeError, OverflowError, RecursionError, IndexError):
+                  raise Refused("plist-decode") from None
+              dialect, target = extract(doc)
+              return verify_target(dialect, target)
           
           
-          
-          
-          # Supplemental shape-only observation. This never changes the classifier.
-          # The only public vocabulary is the fixed tuple count buckets and these enums.
-          SHAPE_LABELS = (
-              "other-structure", "unexpected-header", "section-order", "no-available-header",
-              "row-before-header", "available-not-row", "available-row-bound", "available-row-trailer",
-              "available-field-syntax", "available-duplicate-key", "available-key-os",
-              "available-key-error", "available-key-other", "available-value-shape",
-              "available-platform-missing", "available-platform-other", "available-arch-missing",
-              "available-arch-other", "available-id-missing", "available-id-shape", "available-name-missing",
-              "available-generic-repeat", "ineligible-empty", "ineligible-not-row",
-              "ineligible-field-syntax", "ineligible-duplicate-key", "ineligible-key-other",
-              "ineligible-reason-position", "ineligible-required-fields", "ineligible-value-shape",
-          )
-          
-          
-          def row_shape(line, section):
-              if section == "available" and line.endswith(b"},"):
-                  return "available-row-trailer"
-              if not (line.startswith(b"{") and line.endswith(b"}")):
-                  return section + "-not-row"
-              if section == "available" and len(line) > 1024:
-                  return "available-row-bound"
-              allowed = ROW_KEYS | ({b"OS", b"error"} if section == "ineligible" else set())
-              fields = {}
-              items = line[1:-1].split(b",")
-              for at, item in enumerate(items):
-                  key, sep, value = item.strip(b" \t").partition(b":")
-                  value = value.strip(b" \t")
-                  if not sep:
-                      return section + "-field-syntax"
-                  if key in fields:
-                      return section + "-duplicate-key"
-                  if key not in allowed:
-                      return {b"OS":"available-key-os", b"error":"available-key-error"}.get(key, section + "-key-other")
-                  if not value:
-                      return section + "-value-shape"
-                  if section == "ineligible" and key == b"error" and at != len(items)-1:
-                      return "ineligible-reason-position"
-                  fields[key] = value
-              if section == "ineligible":
-                  if not ({b"platform", b"error"} <= fields.keys()) or not ({b"name", b"id"} & fields.keys()):
-                      return "ineligible-required-fields"
-                  return "ineligible-value-shape"
-              if b"platform" not in fields:
-                  return "available-platform-missing"
-              if fields[b"platform"] != b"macOS":
-                  return "available-platform-other"
-              if b"arch" not in fields:
-                  return "available-arch-missing"
-              if fields[b"arch"] not in (b"arm64", b"x86_64"):
-                  return "available-arch-other"
-              if b"id" not in fields:
-                  return "available-id-missing"
-              if not CONCRETE_ID.fullmatch(fields[b"id"]):
-                  return "available-id-shape"
-              if b"name" not in fields:
-                  return "available-name-missing"
-              return "available-value-shape"
-          
-          
-          def listing_structure(raw):
-              # Called only for established shape holds, on the same bounded private raw
-              # bytes. Counts saturate at 2; output never copies any raw field, line, or ID.
-              if type(raw) is not bytes or not 0 < len(raw) <= CAP:
-                  return "a0-i0-other-structure"
-              lines = [line.strip(b" \t\r") for line in raw.split(b"\n")]
-              counts = (min(2, lines.count(AVAILABLE)), min(2, lines.count(INELIGIBLE)))
-              phase = "prefix"
-              generic = 0
-              ineligible = 0
-              label = "other-structure"
-              for line in lines:
-                  if not line:
-                      continue
-                  if line == AVAILABLE:
-                      if phase != "prefix":
-                          label = "section-order"
-                          break
-                      phase = "available"
-                  elif line == INELIGIBLE:
-                      if phase != "available":
-                          label = "section-order"
-                          break
-                      phase = "ineligible"
-                  elif line.startswith((b"Available destinations", b"Ineligible destinations")):
-                      label = "unexpected-header"
-                      break
-                  elif phase == "available":
-                      row = available_row(line)
-                      if row is None:
-                          label = row_shape(line, phase)
-                          break
-                      if row[0] == "generic":
-                          generic += 1
-                          if generic > 1:
-                              label = "available-generic-repeat"
-                              break
-                  elif phase == "ineligible":
-                      if not ineligible_row(line):
-                          label = row_shape(line, phase)
-                          break
-                      ineligible += 1
-                  elif line.startswith(b"{"):
-                      label = "row-before-header"
-                      break
-              else:
-                  if phase == "prefix":
-                      label = "no-available-header"
-                  elif phase == "ineligible" and not ineligible:
-                      label = "ineligible-empty"
-              if label not in SHAPE_LABELS:
-                  label = "other-structure"
-              return f"a{counts[0]}-i{counts[1]}-{label}"
-          
-          
-          
-          # Strictly diagnostic, only for zero exact section headings + pre-header row.
-          # The trace is a closed vocabulary; this path never admits any row.
-          LAYOUT_POSITION = ("none", "before", "after", "both")
-          LAYOUT_FAMILY = ("absent", "bare-available", "bare-ineligible", "decorated-available",
-                           "decorated-ineligible", "available-other", "ineligible-other",
-                           "generic-heading", "mixed")
-          LAYOUT_ROW = ("known-available-shape", "known-ineligible-shape", "brace-other",
-                        "brace-comma", "brace-open", "json-like")
-          LAYOUT_KEYS = (b"platform", b"arch", b"variant", b"id", b"name", b"OS", b"error")
-          SGR_DECORATION = re.compile(rb"\x1b\[[0-9;]{0,12}m")
-          
-          
-          def heading_family(line):
-              plain = SGR_DECORATION.sub(b"", line).strip(b" \t\r")
-              plain = plain.replace(b"\xe2\x80\x9c",b'"').replace(b"\xe2\x80\x9d",b'"')
-              plain = plain.replace(b"\xe2\x80\x98",b"'").replace(b"\xe2\x80\x99",b"'")
-              if plain == AVAILABLE and line != AVAILABLE:
-                  return "decorated-available"
-              if plain == INELIGIBLE and line != INELIGIBLE:
-                  return "decorated-ineligible"
-              low = plain.lower()
-              if low == b"available destinations:":
-                  return "bare-available"
-              if low == b"ineligible destinations:":
-                  return "bare-ineligible"
-              if low.startswith((b"available destinations", b"eligible destinations")):
-                  return "available-other"
-              if low.startswith((b"ineligible destinations", b"unavailable destinations")):
-                  return "ineligible-other"
-              if low.startswith(b"destinations") and low.endswith(b":"):
-                  return "generic-heading"
-              return "absent"
-          
-          
-          def row_layout(line):
-              if line.lstrip(b"{ \t").startswith(b'"'):
-                  return "json-like"
-              if line.endswith(b"},"):
-                  return "brace-comma"
-              if not line.endswith(b"}"):
-                  return "brace-open"
-              if available_row(line) is not None:
-                  return "known-available-shape"
-              if ineligible_row(line):
-                  return "known-ineligible-shape"
-              return "brace-other"
-          
-          
-          def headingless_layout(raw):
-              if type(raw) is not bytes or not 0 < len(raw) <= CAP:
-                  return "na"
-              lines = [line.strip(b" \t\r") for line in raw.split(b"\n")]
-              first_row = next((i for i, line in enumerate(lines) if line.startswith(b"{")), None)
-              if first_row is None:
-                  return "na"
-              if AVAILABLE in lines or INELIGIBLE in lines:
-                  return "na"
-              # Keep only a saturated nonblank prefix count and a closed heading class.
-              # No line lengths, text fragments, raw keys or values leave this process.
-              prefix = min(2, sum(bool(line) for line in lines[:first_row]))
-              positions = set()
-              families = set()
-              for i, line in enumerate(lines):
-                  if not 0 < len(line) <= 256 or line.startswith(b"{"):
-                      continue
-                  family = heading_family(line)
-                  if family != "absent":
-                      positions.add("before" if i < first_row else "after")
-                      families.add(family)
-              where = "both" if len(positions) > 1 else next(iter(positions), "none")
-              shape = "mixed" if len(families) > 1 else next(iter(families), "absent")
-              first = lines[first_row]
-              known_prefixes = {
-                  field.lstrip(b" \t").partition(b":")[0]
-                  for field in first[1:].split(b",",16)[:16] if b":" in field
-              }
-              mask = sum(1 << idx for idx, key in enumerate(LAYOUT_KEYS) if key in known_prefixes)
-              return f"p{prefix}-h{where}-{shape}-r{row_layout(first)}-k{mask:02x}"
-          
+          import contextlib
+          import errno
+          import selectors
+          import signal
+          import struct
+          import time
           
           DRIVER_ROOT = "/Applications/Xcode_27.3_Release_Candidate.app/Contents/Developer"
           DRIVER = DRIVER_ROOT + "/usr/bin/xcodebuild"
-          DISCOVERY = (DRIVER, "-project", "ToySelection.xcodeproj", "-scheme", "ToySelection", "-showdestinations")
-          TIME_LIMIT = 45.0
+          SDK = DRIVER_ROOT + "/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+          TIME_LIMIT = 180.0
           REAP_LIMIT = 3.0
           TICK = 0.25
           
+          
+          
+          BINARY_CAP = 16 * 1024 * 1024
+          BUILD_CAP = 4 * 1024 * 1024
+          
+          
+          def descend(stack, parent, leaf):
+              fd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+              stack.callback(os.close, fd)
+              return fd
+          
+          
+          def matching(parent, suffixes):
+              found = []
+              with os.scandir(parent) as entries:
+                  for i, entry in enumerate(entries):
+                      require(i < 64, "inventory")
+                      if entry.name.endswith(suffixes):
+                          require(re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", entry.name) is not None, "inventory")
+                          found.append(entry.name)
+              return found
+          
+          
+          def bounded_leaf(parent, name, cap):
+              fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+              def identity(row):
+                  return (row.st_dev, row.st_ino, row.st_mode, row.st_nlink, row.st_size, row.st_mtime_ns, row.st_ctime_ns)
+              try:
+                  start = os.fstat(fd)
+                  require(stat.S_ISREG(start.st_mode) and start.st_nlink == 1 and 0 < start.st_size <= cap, "leaf")
+                  with os.fdopen(fd, "rb", closefd=False) as stream:
+                      raw = stream.read(cap + 1)
+                  end = os.fstat(fd)
+                  named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                  require(len(raw) == start.st_size and identity(start) == identity(end) == identity(named), "leaf")
+                  return raw
+              finally:
+                  os.close(fd)
+          
+          
+          def arm64_test_bundle(raw):
+              if type(raw) is not bytes or not 40 <= len(raw) <= BINARY_CAP or not raw.startswith(b"\xcf\xfa\xed\xfe"):
+                  return False
+              _, cpu, subtype, kind, ncmds, cmd_bytes, _, _ = struct.unpack_from("<8I", raw)
+              if (cpu != 0x0100000c or subtype not in (0, 1) or kind != 8 or not 1 <= ncmds <= 4096 or
+                      not 8 * ncmds <= cmd_bytes <= min(len(raw) - 32, 4 * 1024 * 1024)):
+                  return False
+              text_name = b"__TEXT".ljust(16, b"\0")
+              section_name = b"__text".ljust(16, b"\0")
+              pos, end = 32, 32 + cmd_bytes
+              uuid_seen = text_segment_seen = text_seen = False
+              for _ in range(ncmds):
+                  if pos + 8 > end:
+                      return False
+                  cmd, step = struct.unpack_from("<II", raw, pos)
+                  if step < 8 or step & 7 or pos + step > end:
+                      return False
+                  if cmd == 0x1b:  # LC_UUID: load_command (8) + data (16)
+                      if step != 24 or uuid_seen:
+                          return False
+                      uuid_seen = True
+                  elif cmd == 0x19:  # LC_SEGMENT_64: 72 + nsects * 80
+                      if step < 72:
+                          return False
+                      seg, vm, vm_size, file, file_size, maxprot, initprot, count, _ = struct.unpack_from(
+                          "<16sQQQQiiII", raw, pos + 8)
+                      if count > (step - 72) // 80 or step != 72 + count * 80:
+                          return False
+                      if seg == text_name:
+                          if (text_segment_seen or not vm_size or not file_size or vm > 0xffffffffffffffff - vm_size or
+                                  file > len(raw) or file_size > len(raw) - file or not maxprot & 4 or not initprot & 4):
+                              return False
+                          text_segment_seen = True
+                          for i in range(count):
+                              sect, container, addr, size, offset, _, _, _, flags, _, _, _ = struct.unpack_from(
+                                  "<16s16sQQIIIIIIII", raw, pos + 72 + i * 80)
+                              if sect != section_name:
+                                  continue
+                              # Match one regular file-backed instruction section, not
+                              # a zerofill/metadata record or bytes inside load commands.
+                              if (text_seen or container != text_name or not size or flags & 0xff or
+                                      not flags & 0x80000400 or offset < end or offset < file or addr < vm or
+                                      offset - file > file_size or size > file_size - (offset - file) or
+                                      addr - vm > vm_size or size > vm_size - (addr - vm) or
+                                      addr - vm != offset - file):
+                                  return False
+                              text_seen = True
+                  pos += step
+              return pos == end and uuid_seen and text_segment_seen and text_seen
+          
+          
+          def inventory(scratch):
+              with contextlib.ExitStack() as stack:
+                  root = descend(stack, None, scratch)
+                  dd = descend(stack, root, "dd")
+                  build = descend(stack, dd, "Build")
+                  products = descend(stack, build, "Products")
+                  found = matching(products, (".xctestrun", ".xctest"))
+                  manifests = [name for name in found if name.endswith(".xctestrun")]
+                  require(len(manifests) == len(found) == 1, "inventory")
+                  debug = descend(stack, products, "Debug")
+                  require(matching(debug, ".xctest") == ["ToySelection.xctest"], "inventory")
+                  bundle = descend(stack, debug, "ToySelection.xctest")
+                  bundle_contents = descend(stack, bundle, "Contents")
+                  binary_dir = descend(stack, bundle_contents, "MacOS")
+                  image = bounded_leaf(binary_dir, "ToySelection", BINARY_CAP)
+                  require(arm64_test_bundle(image), "arm64-shape")
+                  image_hash = sha256(image).hexdigest()
+                  try:
+                      run_bytes = bounded_leaf(products, manifests[0], CAP)
+                      return "built-metadata-shape", classify(run_bytes), image_hash, sha256(run_bytes).hexdigest()
+                  except (Refused, OSError, ValueError):
+                      return "metadata-hold", "na", image_hash, "na"
           
           
           class CaptureStop(Exception):
@@ -864,7 +812,7 @@ jobs:
                           continue
                       if not block:
                           break
-                      room = CAP - len(data)
+                      room = BUILD_CAP - len(data)
                       if len(block) > room:
                           overflow = True
                       data.extend(block[:room])
@@ -972,8 +920,10 @@ jobs:
           
           
           def observe(scratch, cancelled):
-              if (not re.fullmatch(r"/[A-Za-z0-9_./-]+/selection-discovery\.[A-Za-z0-9]{8}", scratch) or
+              if (not re.fullmatch(r"/[A-Za-z0-9_./-]+/selection-build\.[A-Za-z0-9]{8}", scratch) or
                       os.getcwd() != scratch + "/project"):
+                  return None, "capture-scope", "no-child"
+              if os.path.lexists(scratch + "/dd"):
                   return None, "capture-scope", "no-child"
               if cancelled():
                   return None, "capture-interrupted", "no-child"
@@ -999,9 +949,12 @@ jobs:
                       return None, "capture-interrupted", "no-child"
                   env = {"HOME": scratch + "/home", "TMPDIR": scratch + "/tmp", "LC_ALL": "C",
                          "PATH": "/usr/bin:/bin", "DEVELOPER_DIR": DRIVER_ROOT}
+                  argv = (DRIVER, "-project", "ToySelection.xcodeproj", "-scheme", "ToySelection",
+                          "-configuration", "Debug", "-sdk", SDK, "-destination", "generic/platform=macOS",
+                          "-derivedDataPath", scratch + "/dd", "build-for-testing")
                   deadline = time.monotonic() + TIME_LIMIT
                   try:
-                      pid = os.posix_spawn(DRIVER, DISCOVERY, env, file_actions=actions, setsid=True,
+                      pid = os.posix_spawn(DRIVER, argv, env, file_actions=actions, setsid=True,
                                            setsigdef=(signal.SIGCHLD, signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
                   except (OSError, ValueError, NotImplementedError):
                       return None, "capture-start-failed", "unverified"
@@ -1030,24 +983,33 @@ jobs:
                   elif overflow:
                       outcome = "capture-overflow"
                   elif code != 0:
-                      outcome = "listing-command-failed"
+                      outcome = "build-command-failed"
                   else:
-                      outcome = classify(data)
-                  detail = listing_structure(data) if outcome in ("listing-shape", "ineligible-listing-shape") else "na"
-                  layout = headingless_layout(data) if detail == "a0-i0-row-before-header" else "na"
-                  return code, outcome, "direct-child-reaped", detail, layout
+                      try:
+                          outcome, dialect, image, metadata = inventory(scratch)
+                      except (Refused, OSError, ValueError, struct.error):
+                          return code, "artifact-hold", "direct-child-reaped"
+                      if cancelled():
+                          return code, "capture-interrupted", "direct-child-reaped"
+                      if time.monotonic() >= deadline:
+                          return code, "capture-timeout", "direct-child-reaped"
+                      return code, outcome, "direct-child-reaped", dialect, image, metadata
+                  return code, outcome, "direct-child-reaped"
               finally:
                   if writefd is not None:
                       os.close(writefd)
                   os.close(readfd)
           
           
-          def receipt(code, outcome, state, detail="na", layout="na"):
+          
+          def receipt(code, outcome, state, dialect="na", image="na", metadata="na"):
               if code is None:
-                  return "not-observed:not-observed:" + outcome + ":" + state + ":" + detail + ":" + layout
-              if code < 0:
-                  return str(128 - code) + ":signaled:" + outcome + ":" + state + ":" + detail + ":" + layout
-              return str(code) + ":exited:" + outcome + ":" + state + ":" + detail + ":" + layout
+                  command, termination = "not-observed", "not-observed"
+              elif code < 0:
+                  command, termination = str(128 - code), "signaled"
+              else:
+                  command, termination = str(code), "exited"
+              return ":".join((command, termination, outcome, state, dialect, image, metadata))
           
           
           if __name__ == "__main__":
@@ -1063,30 +1025,31 @@ jobs:
                   print(receipt(None, "capture-scope", "no-child"))
               else:
                   print(receipt(*observe(sys.argv[1], lambda: interrupted)))
-          TOY_DISCOVERY_LAYOUT_V6
-          [[ $(/usr/bin/shasum -a 256 toy_destination_gate.py | /usr/bin/cut -d " " -f 1) == 54f822b850726cf183926650df229f239bd810bb6495b84cea9263508656e1e5 ]] || hold destination-parser-pin
+          TOY_GENERIC_BUILD_RUNNER_V1
+          [[ $(/usr/bin/shasum -a 256 generic_macos_build.py | /usr/bin/cut -d " " -f 1) == e87d3d5f4cda90686a077d8771f01ffa1313adb0abb55006f2c651383d4b74ef ]] || hold generic-owner-pin
           python=/opt/homebrew/bin/python3
           [[ -x "$python" ]] || hold metadata-interpreter
           clean_python() {
             /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C PATH=/usr/bin:/bin "$python" -I -B -S "$@"
           }
           clean_python -c 'import sys; raise SystemExit(sys.version_info[:3] != (3, 15, 3))' >/dev/null || hold metadata-interpreter
-          # Parents keep only a bounded in-memory pipe prefix; no inherited Xcode file limit.
           preserve_scratch=1
           process_cleanup=unverified
           outcome=capture-receipt-unavailable
-          if capture_receipt=$(clean_python "$scratch/project/toy_destination_gate.py" "$scratch") &&
-             [[ "$capture_receipt" =~ ^(not-observed|[0-9]{1,3}):(not-observed|exited|signaled):(eligible-standard-arm64|listing-shape|ineligible-listing-shape|listing-unavailable|no-eligible-arm64|ambiguous-arm64|nonstandard-arm64|listing-command-failed|capture-timeout|capture-interrupted|capture-overflow|capture-scope|capture-start-failed|capture-error|capture-custody-lost|capture-custody-unsupported):(direct-child-reaped|no-child|unverified):(na|a[012]-i[012]-(other-structure|unexpected-header|section-order|no-available-header|row-before-header|available-not-row|available-row-bound|available-row-trailer|available-field-syntax|available-duplicate-key|available-key-os|available-key-error|available-key-other|available-value-shape|available-platform-missing|available-platform-other|available-arch-missing|available-arch-other|available-id-missing|available-id-shape|available-name-missing|available-generic-repeat|ineligible-empty|ineligible-not-row|ineligible-field-syntax|ineligible-duplicate-key|ineligible-key-other|ineligible-reason-position|ineligible-required-fields|ineligible-value-shape)):(na|p[012]-h(none|before|after|both)-(absent|bare-available|bare-ineligible|decorated-available|decorated-ineligible|available-other|ineligible-other|generic-heading|mixed)-r(known-available-shape|known-ineligible-shape|brace-other|brace-comma|brace-open|json-like)-k[0-7][0-9a-f])$ ]]; then
+          if capture_receipt=$(clean_python "$scratch/project/generic_macos_build.py" "$scratch") &&
+             [[ "$capture_receipt" =~ ^(not-observed|[0-9]{1,3}):(not-observed|exited|signaled):(built-metadata-shape|metadata-hold|artifact-hold|build-command-failed|capture-timeout|capture-interrupted|capture-overflow|capture-scope|capture-start-failed|capture-error|capture-custody-lost|capture-custody-unsupported):(direct-child-reaped|no-child|unverified):(na|legacy|v2):(na|[a-f0-9]{64}):(na|[a-f0-9]{64})$ ]]; then
             listing_status=${BASH_REMATCH[1]}
             listing_termination=${BASH_REMATCH[2]}
             outcome=${BASH_REMATCH[3]}
             process_cleanup=${BASH_REMATCH[4]}
-            listing_structure=${BASH_REMATCH[5]}
-            listing_layout=${BASH_REMATCH[7]}
+            dialect=${BASH_REMATCH[5]}
+            image=${BASH_REMATCH[6]}
+            metadata=${BASH_REMATCH[7]}
           else
             exit 1
           fi
           [[ "$process_cleanup" != unverified ]] || exit 1
           preserve_scratch=0
           [[ "$listing_status" == 0 && "$listing_termination" == exited &&
-             "$outcome" == eligible-standard-arm64 && "$process_cleanup" == direct-child-reaped ]] || exit 1
+             "$outcome" == built-metadata-shape && "$process_cleanup" == direct-child-reaped &&
+             "$dialect" != na && "$image" != na && "$metadata" != na ]] || exit 1
