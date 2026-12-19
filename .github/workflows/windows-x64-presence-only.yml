@@ -1,5 +1,5 @@
-# Disarmed local review. Invented source only; no workflow is installed.
-name: Invented Xcode 27 metadata only
+# Disarmed discovery-only review. Exact public invented toy, no build or tests.
+name: Invented Xcode 27 destination discovery only
 "on":
   workflow_dispatch:
     inputs:
@@ -16,7 +16,7 @@ jobs:
       github.repository_id == '1501192751' &&
       github.event.repository.private == false &&
       github.event.repository.visibility == 'public' &&
-      github.ref == 'refs/heads/review/xcode27-invented-build-diagnostic' &&
+      github.ref == 'refs/heads/review/xcode27-invented-destination-discovery' &&
       github.actor == 'colombianh' &&
       inputs.approved_commit == github.sha
     runs-on: xcode-27
@@ -24,7 +24,7 @@ jobs:
     env:
       APPROVED_COMMIT: ${{ inputs.approved_commit }}
     steps:
-      - name: Build one invented fixture and inspect selection metadata only
+      - name: Observe one invented scheme's destinations only
         shell: bash
         run: |
           set -euo pipefail
@@ -47,39 +47,43 @@ jobs:
              $(/usr/bin/plutil -extract CFBundleShortVersionString raw "$dev/../version.plist") == 27.3 &&
              $(/usr/bin/plutil -extract Version raw "$sdk/SDKSettings.json") == 27.3 ]] || hold apple-toolchain-observation
           [[ ${RUNNER_TEMP:-} =~ ^/[A-Za-z0-9_./-]+$ && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]] || hold temp-root
-          scratch=$(/usr/bin/mktemp -d "$RUNNER_TEMP/selection-toy.XXXXXXXX")
-          scope_ready=0
-          build_status=0
-          build_failure=
-          format=
-          image_sha=
-          metadata_sha=
+          temp_physical=$(cd -P "$RUNNER_TEMP" && pwd -P) || hold temp-root
+          temp_mode=$(/usr/bin/stat -f %Lp "$temp_physical") || hold temp-root-stat
+          uid=$(/usr/bin/id -u)
+          [[ "$temp_physical" == "$RUNNER_TEMP" && "$temp_mode" =~ ^[0-7]{3,4}$ &&
+             $(/usr/bin/stat -f %u "$temp_physical") == "$uid" ]] || hold temp-root-identity
+          (( (8#$temp_mode & 0022) == 0 )) || hold temp-root-mode
+          temp_id=$(/usr/bin/stat -f '%d:%i' "$temp_physical") || hold temp-root-stat
+          scratch=$(/usr/bin/mktemp -d "$temp_physical/selection-discovery.XXXXXXXX")
+          scratch_id=$(/usr/bin/stat -f '%d:%i' "$scratch") || hold scratch-stat
+          listing_status=not-observed
+          outcome=not-assessed
           cleanup() {
             status=$?
             trap - EXIT
             cd / || status=1
             case "$scratch" in
-              "$RUNNER_TEMP"/selection-toy.????????) /bin/rm -rf -- "$scratch" || status=1 ;;
-              *) status=1 ;;
+              "$temp_physical"/selection-discovery.????????)
+                if [[ -d "$scratch" && ! -L "$scratch" &&
+                      $(/usr/bin/stat -f '%d:%i' "$temp_physical") == "$temp_id" &&
+                      $(/usr/bin/stat -f '%d:%i' "$scratch") == "$scratch_id" ]] &&
+                   /bin/rm -rf -- "$scratch" && [[ ! -e "$scratch" && ! -L "$scratch" ]]; then
+                  printf 'TOY_DESTINATION_DISCOVERY_ONLY showdestinations_command_exit=%s outcome=%s context=project-scheme-defaults scratch_removed=1\n' "$listing_status" "$outcome"
+                else
+                  hold scratch-removal-unverified
+                fi ;;
+              *) hold scratch-removal-unverified ;;
             esac
-            if [[ -e "$scratch" || -L "$scratch" ]]; then
-              printf 'TOY_METADATA_HOLD cleanup\n'
-              exit 1
-            fi
-            if [[ "$status" == 0 && "$scope_ready" == 1 ]]; then
-              printf 'TOY_XCODE27_BUILD_METADATA_ONLY build_command_exit=0 format=%s metadata_sha256=%s test_executable_sha256=%s selected_metadata_ids=1 tests_started=not-assessed scratch_removed=1\n' "$format" "$metadata_sha" "$image_sha"
-            elif [[ "$status" != 0 && "$build_status" -ge 1 && "$build_status" -le 255 && -n "$build_failure" ]]; then
-              printf 'TOY_XCODE27_BUILD_FAILURE build_command_exit=%s diagnostic=%s scratch_removed=1\n' "$build_status" "$build_failure"
-            else
-              [[ "$status" != 0 ]] || status=1
-            fi
             exit "$status"
           }
           trap cleanup EXIT
           trap 'exit 125' HUP INT TERM
-          mkdir "$scratch"/{home,tmp,project}
+          [[ -d "$scratch" && ! -L "$scratch" &&
+             $(/usr/bin/stat -f %u "$scratch") == "$uid" &&
+             $(/usr/bin/stat -f %Lp "$scratch") == 700 ]] || hold scratch-identity
+          /bin/mkdir "$scratch"/{home,tmp,project}
           cd "$scratch/project"
-          mkdir -p ToySelection.xcodeproj/xcshareddata/xcschemes
+          /bin/mkdir -p ToySelection.xcodeproj/xcshareddata/xcschemes
           /bin/cat > 'ToyBridge.swift' <<'INVENTED_BUNDLED_XCODE_INPUT_1'
           import ToyEnums
           
@@ -494,315 +498,183 @@ jobs:
           [[ $(/usr/bin/shasum -a 256 "ToySelection.xcodeproj/project.pbxproj" | /usr/bin/cut -d " " -f 1) == 2b411f2a7b4fb60d30d67ef2ee564fbcf5dd5b850bf68c94dad8c49c7e3161a1 ]] || hold inputs
           [[ $(/usr/bin/shasum -a 256 "ToySelection.xcodeproj/xcshareddata/xcschemes/ToySelection.xcscheme" | /usr/bin/cut -d " " -f 1) == 87ae0ad35a2516b65278cfcf132a425e1f9d3df5b3a223a56b2385071cf4f9ef ]] || hold inputs
           [[ $(/usr/bin/shasum -a 256 "ToyTests.swift" | /usr/bin/cut -d " " -f 1) == 87807f510754b80046a549117d034ad538055ad236bb1b4de556c13f9503f86c ]] || hold inputs
-          run_xcode() {
-            /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C PATH=/usr/bin:/bin     DEVELOPER_DIR="$dev" "$driver" "$@"
-          }
-          destination=platform=macOS,arch=arm64,variant=macOS
-          /bin/cat > 'toy_xctestrun_metadata.py' <<'METADATA_REVIEWER_LITERAL_V3'
-          """Disarmed, invented project metadata only. No test, subprocess, or bundle execution."""
-          from hashlib import sha256
+          /bin/cat > 'toy_destination_gate.py' <<'TOY_DISCOVERY_GATE_STRICT_V2'
+          """One invented scheme; emit literal shape verdicts, never any listing bytes."""
           import os
-          import plistlib
           import re
           import stat
           import sys
           
-          CAP = 131072
-          META = "__xctestrun_metadata__"
-          V2 = "TestConfigurations"
-          TARGET = "ToyTests"
-          CASE = "ToySelectionTests/testContextualMembers"
-          BUNDLE = "__TESTROOT__/Debug/ToySelection.xctest"
-          APPLE_XCTEST = "/Applications/Xcode_27.3_Release_Candidate.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest"
-          APPLE_XCTEST_PLACEHOLDER = "__PLATFORMS__/MacOSX.platform/Developer/Library/Xcode/Agents/xctest"
-          EXPECTED_PRODUCTS = {
-              "__TESTROOT__/Debug/ToySelection.xctest",
-              "__TESTROOT__/Debug/libToyBridge.a",
-              "__TESTROOT__/Debug/libToyEnums.a",
-          }
+          CAP = 65536
+          AVAILABLE = b'Available destinations for the "ToySelection" scheme:'
+          INELIGIBLE = b'Ineligible destinations for the "ToySelection" scheme:'
+          ROW_KEYS = {b"platform", b"arch", b"variant", b"id", b"name"}
+          CONCRETE_ID = re.compile(rb"(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{16}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
+          GENERIC_ID = b"dvtdevice-DVTMacOSDevicePlaceholder-macos:placeholder"
           
           
-          class Refused(ValueError):
-              pass
+          def bounded_capture(path):
+              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+              try:
+                  start = os.fstat(fd)
+                  if not stat.S_ISREG(start.st_mode) or start.st_nlink != 1 or not 0 < start.st_size <= CAP:
+                      return None
+                  with os.fdopen(fd, "rb", closefd=False) as stream:
+                      raw = stream.read(CAP + 1)
+                  end = os.fstat(fd)
+                  if (len(raw) != start.st_size or start.st_size != end.st_size or
+                          start.st_mtime_ns != end.st_mtime_ns or start.st_ctime_ns != end.st_ctime_ns):
+                      return None
+                  return raw
+              finally:
+                  os.close(fd)
           
           
-          class UniqueDict(dict):
-              def __setitem__(self, key, value):
-                  require(type(key) is str and key not in self, "duplicate-key")
-                  super().__setitem__(key, value)
+          def available_row(line):
+              if not (line.startswith(b"{") and line.endswith(b"}") and 2 < len(line) <= 1024):
+                  return None
+              fields = {}
+              for field in line[1:-1].split(b","):
+                  key, colon, value = field.strip(b" \t").partition(b":")
+                  value = value.strip(b" \t")
+                  if not colon or key not in ROW_KEYS or key in fields or not re.fullmatch(rb"[A-Za-z0-9 :.-]{1,80}", value):
+                      return None
+                  fields[key] = value
+              if fields.get(b"platform") != b"macOS":
+                  return None
+              arch = fields.get(b"arch")
+              if arch is None:
+                  if (set(fields) <= {b"platform", b"name", b"id"} and fields.get(b"name") == b"Any Mac" and
+                          fields.get(b"id", GENERIC_ID) == GENERIC_ID):
+                      return ("generic", False)
+                  return None
+              if arch not in (b"arm64", b"x86_64") or not CONCRETE_ID.fullmatch(fields.get(b"id", b"")) or b"name" not in fields:
+                  return None
+              standard = fields[b"name"] == b"My Mac" and fields.get(b"variant", b"macOS") == b"macOS"
+              return (arch.decode("ascii"), standard)
           
           
-          def require(condition, gate):
-              if not condition:
-                  raise Refused(gate)
-          
-          
-          def shape(node, required, optional=(), gate="schema"):
-              require(isinstance(node, dict), gate)
-              actual = set(node)
-              required, optional = set(required), set(optional)
-              require(required <= actual <= required | optional, gate)
-          
-          
-          def name(value):
-              return type(value) is str and re.fullmatch(r"[ -~]{1,80}", value) is not None
-          
-          
-          def version(meta, want):
-              shape(meta, {"FormatVersion"}, gate="format-version")
-              v = meta["FormatVersion"]
-              require(type(v) is int and v == want, "format-version")
-          
-          
-          def extract(doc):
-              require(isinstance(doc, dict), "root")
-              if V2 in doc:
-                  shape(doc, {META, V2}, {"TestPlan", "CodeCoverageBuildableInfos"}, "v2-root")
-                  version(doc[META], 2)
-                  if "TestPlan" in doc:
-                      plan = doc["TestPlan"]
-                      shape(plan, {"Name"}, {"IsDefault"}, "v2-test-plan")
-                      require(name(plan["Name"]) and type(plan.get("IsDefault", True)) is bool, "v2-test-plan")
-                  if "CodeCoverageBuildableInfos" in doc:
-                      require(type(doc["CodeCoverageBuildableInfos"]) is list and not doc["CodeCoverageBuildableInfos"],
-                              "code-coverage")
-                  confs = doc[V2]
-                  require(type(confs) is list and len(confs) == 1, "v2-config-count")
-                  conf = confs[0]
-                  shape(conf, {"Name", "TestTargets"}, {"IsEnabled"}, "v2-config")
-                  require(name(conf["Name"]) and conf.get("IsEnabled", True) is True, "v2-config")
-                  targets = conf["TestTargets"]
-                  require(type(targets) is list and len(targets) == 1, "v2-target-count")
-                  return "v2", targets[0]
-              shape(doc, {TARGET}, {META}, "legacy-root")
-              if META in doc:
-                  version(doc[META], 1)
-              return "legacy", doc[TARGET]
-          
-          
-          def verify_target(dialect, entry):
-              required = {"TestBundlePath", "TestHostPath", "OnlyTestIdentifiers"}
-              if dialect == "v2":
-                  required.add("BlueprintName")
-              extra = {"BlueprintName", "ProductModuleName", "SkipTestIdentifiers", "DependentProductPaths",
-                       "TestingEnvironmentVariables", "EnvironmentVariables", "CommandLineArguments",
-                       "SystemAttachmentLifetime", "UserAttachmentLifetime", "TestHostBundleIdentifier",
-                       "IsUITestBundle", "IsAppHostedTestBundle", "IsXCTRunnerHostedTestBundle"}
-              shape(entry, required, extra, "test-target")
-              require(entry.get("BlueprintName", TARGET) == TARGET and entry.get("ProductModuleName", TARGET) == TARGET,
-                      "target-name")
-              require(type(entry["TestBundlePath"]) is str and entry["TestBundlePath"] == BUNDLE, "test-bundle")
-              host = entry["TestHostPath"]
-              require(type(host) is str and host in (APPLE_XCTEST, APPLE_XCTEST_PLACEHOLDER), "apple-xctest-host")
-              if "TestHostBundleIdentifier" in entry:
-                  require(name(entry["TestHostBundleIdentifier"]), "opaque-host-bundle-id")
-              for k in ("IsUITestBundle", "IsAppHostedTestBundle", "IsXCTRunnerHostedTestBundle"):
-                  require(entry.get(k, False) is False, "non-app-host")
-              ids = entry["OnlyTestIdentifiers"]
-              require(type(ids) is list and len(ids) == 1 and type(ids[0]) is str and ids[0] == CASE, "selected-identifiers")
-              skipped = entry.get("SkipTestIdentifiers", [])
-              require(type(skipped) is list and len(skipped) == 0, "skip-identifiers")
-              products = entry.get("DependentProductPaths", [])
-              require(type(products) is list and all(type(x) is str and x in EXPECTED_PRODUCTS for x in products)
-                      and len(set(products)) == len(products), "dependent-products")
-              # These parameters are not used: no test invocation exists. Bound known
-              # ordinary generated metadata while failing closed on extra launch fields.
-              for k in ("TestingEnvironmentVariables", "EnvironmentVariables"):
-                  env = entry.get(k, {})
-                  require(isinstance(env, dict) and len(env) <= 24 and all(name(a) and type(b) is str and len(b) <= 1024
-                           for a, b in env.items()), "opaque-environment")
-              args = entry.get("CommandLineArguments", [])
-              require(type(args) is list and len(args) == 0, "no-test-arguments")
-              for k in ("SystemAttachmentLifetime", "UserAttachmentLifetime"):
-                  if k in entry:
-                      require(entry[k] in ("keepAlways", "deleteOnSuccess", "keepNever"), "attachment-shape")
-              return dialect
+          def ineligible_row(line):
+              # Deliberately narrow single-line format: valid tuple, unique known keys,
+              # real row locator and one nonempty, final reason without field delimiters.
+              if not (line.startswith(b"{") and line.endswith(b"}") and 2 < len(line) <= 2048):
+                  return False
+              fields = {}
+              parts = line[1:-1].split(b",")
+              for at, field in enumerate(parts):
+                  key, sep, value = field.strip(b" \t").partition(b":")
+                  value = value.strip(b" \t")
+                  if not sep or key in fields:
+                      return False
+                  if key == b"error":
+                      if at != len(parts) - 1 or not re.fullmatch(rb"[ -~]{1,512}", value) or b"{" in value or b"}" in value:
+                          return False
+                  elif key == b"OS":
+                      if not re.fullmatch(rb"[A-Za-z0-9 .-]{1,40}", value):
+                          return False
+                  elif key in ROW_KEYS:
+                      if not re.fullmatch(rb"[A-Za-z0-9 :._-]{1,80}", value):
+                          return False
+                  else:
+                      return False
+                  fields[key] = value
+              return b"platform" in fields and b"error" in fields and (b"id" in fields or b"name" in fields)
           
           
           def classify(raw):
-              require(type(raw) is bytes and 0 < len(raw) <= CAP, "input-size")
-              require(raw.startswith(b"bplist00") or raw.startswith(b"<?xml"), "input-header")
-              if raw.startswith(b"<?xml"):
-                  # Standard Apple PUBLIC plist DTD header is allowed as declaration,
-                  # but no custom entity or internal subset.
-                  require(b"<!ENTITY" not in raw and b"[" not in raw.split(b"<plist", 1)[0], "xml-entities")
-              try:
-                  doc = plistlib.loads(raw, dict_type=UniqueDict)
-              except Refused:
-                  raise
-              except (plistlib.InvalidFileException, ValueError, TypeError, OverflowError, RecursionError, IndexError):
-                  raise Refused("plist-decode") from None
-              dialect, target = extract(doc)
-              return verify_target(dialect, target)
-          
-          
-          def regular_input(path):
-              flag = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-              fd = os.open(path, flag)
-              try:
-                  first = os.fstat(fd)
-                  require(stat.S_ISREG(first.st_mode) and first.st_nlink == 1 and 0 < first.st_size <= CAP, "file-identity")
-                  data = bytearray()
-                  while len(data) <= CAP:
-                      block = os.read(fd, min(8192, CAP + 1 - len(data)))
-                      if not block:
-                          break
-                      data.extend(block)
-                  last = os.fstat(fd)
-                  named = os.stat(path, follow_symlinks=False)
-                  ident = lambda x: (x.st_dev, x.st_ino, x.st_mode, x.st_uid, x.st_nlink, x.st_size, x.st_mtime_ns, x.st_ctime_ns)
-                  require(ident(first) == ident(last) == ident(named) and len(data) == first.st_size, "file-identity")
-                  return bytes(data)
-              finally:
-                  os.close(fd)
-          
-          
-          def classify_input(path):
-              # The digest names the immutable bytes passed to the classifier, not a
-              # subsequent read of the name or an independently observed file handle.
-              raw = regular_input(path)
-              dialect = classify(raw)
-              return dialect + ":" + sha256(raw).hexdigest()
-          
-          
-          if __name__ == "__main__":
-              try:
-                  require(len(sys.argv) == 2, "argv")
-                  print(classify_input(sys.argv[1]))
-              except (Refused, OSError) as exc:
-                  gate = exc.args[0] if isinstance(exc, Refused) else "file-identity"
-                  print("TOY_METADATA_HOLD " + gate, file=sys.stderr)
-                  sys.exit(78)
-          METADATA_REVIEWER_LITERAL_V3
-          [[ $(/usr/bin/shasum -a 256 toy_xctestrun_metadata.py | /usr/bin/cut -d " " -f 1) == 345d6cd9a15a476b7f94169e161d5bcf78edd7e43da0033617b9a136a9a0b99a ]] || hold metadata-parser-pin
-          python=/opt/homebrew/bin/python3
-          [[ -x "$python" ]] || hold metadata-interpreter
-          # This published image documents 3.15.3; path/version checked, never discovered or substituted.
-          clean_python() {
-            /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C PATH=/usr/bin:/bin     "$python" -I -B -S "$@"
-          }
-          clean_python -c 'import sys; raise SystemExit(sys.version_info[:3] != (3, 15, 3))' >/dev/null || hold metadata-interpreter
-          [[ ! -e "$scratch/dd" && ! -L "$scratch/dd" &&
-             -x "$plat/Library/Xcode/Agents/xctest" ]] || hold fresh-build-roots
-          /bin/cat > 'toy_xcode_failure_class.py' <<'BUILD_FAILURE_CLASS_LITERAL_V1'
-          """Bounded, allowlisted clues for one invented build's failure log. Never emits log text."""
-          import os
-          import re
-          import stat
-          import sys
-          
-          MAX_LOG = 4 * 1024 * 1024
-          MAX_LINE = 8192
-          MISSING_IMPORT = re.compile(rb"(?i:enum case|static property) '(?:plum|east)' is not available due to missing import of defining module 'ToyEnums'")
-          UNINFERRED_MEMBER = re.compile(rb"cannot infer contextual base in reference to member '(?:plum|east)'")
-          MODULE = re.compile(rb"(?:no such module |unable to find module dependency: )'(ToyBridge|ToyEnums|XCTest)'", re.IGNORECASE)
-          SOURCE_ERROR = re.compile(rb"[0-9]{1,8}:[0-9]{1,8}: (?:fatal )?error: (.{1,2048})")
-          
-          
-          def stable_log(path):
-              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-              try:
-                  first = os.fstat(fd)
-                  if not stat.S_ISREG(first.st_mode) or first.st_nlink != 1 or not (0 < first.st_size <= MAX_LOG):
-                      return None
-                  chunks = bytearray()
-                  while len(chunks) <= MAX_LOG:
-                      item = os.read(fd, min(16384, MAX_LOG + 1 - len(chunks)))
-                      if not item:
-                          break
-                      chunks.extend(item)
-                  last = os.fstat(fd)
-                  if (first.st_size != len(chunks) or first.st_size != last.st_size or
-                          first.st_mtime_ns != last.st_mtime_ns or first.st_ctime_ns != last.st_ctime_ns):
-                      return None
-                  return bytes(chunks)
-              finally:
-                  os.close(fd)
-          
-          
-          def classify(raw, project):
-              if type(raw) is not bytes or not 0 < len(raw) <= MAX_LOG or not raw.endswith(b"\n") or b"\0" in raw:
-                  return "diagnostic-unavailable"
-              clues = set()
-              toy_files = {b"ToyBridge.swift", b"ToyEnums.swift", b"ToyTests.swift"}
+              if type(raw) is not bytes or not 0 < len(raw) <= CAP or not raw.endswith(b"\n") or b"\0" in raw:
+                  return "listing-unavailable"
+              phase = "prefix"
+              arm = []
+              generic = 0
+              ineligible = 0
               for line in raw.split(b"\n"):
-                  if len(line) > MAX_LINE:
+                  line = line.strip(b" \t\r")
+                  if not line:
                       continue
-                  if line.startswith(b"xcodebuild: error: "):
-                      message = line.removeprefix(b"xcodebuild: error: ")
-                      if message == b"Unable to find a destination matching the provided destination specifier:":
-                          clues.add("destination-unresolved")
-                      elif message.startswith(b"SDK ") and message.endswith(b" cannot be located."):
-                          clues.add("sdk-unresolved")
-                      elif (b" does not contain a scheme named " in message or
-                              message.endswith(b" does not contain an Xcode project, workspace or package.")):
-                          clues.add("project-or-scheme-unresolved")
-                  if line in (b"Undefined symbols for architecture arm64:", b"ld: framework 'XCTest' not found",
-                              b"ld: framework not found XCTest"):
-                      clues.add("test-link-diagnostic")
-                  filepart, _, suffix = line.partition(b":")
-                  if filepart.startswith(project + b"/"):
-                      filepart = filepart[len(project) + 1:]
-                  if filepart not in toy_files:
-                      continue
-                  found = SOURCE_ERROR.fullmatch(suffix)
-                  if found is None:
-                      continue
-                  message = found[1]
-                  if filepart == b"ToyTests.swift" and MISSING_IMPORT.fullmatch(message):
-                      clues.add("toy-enum-missing-import")
-                  elif filepart == b"ToyTests.swift" and UNINFERRED_MEMBER.fullmatch(message):
-                      clues.add("toy-member-resolution")
-                  elif MODULE.fullmatch(message):
-                      clues.add("toy-module-unresolved")
-                  else:
-                      clues.add("toy-other-source-error")
-              if len(clues) == 1:
-                  return next(iter(clues))
-              return "multiple-diagnostics" if clues else "unclassified"
+                  if line == AVAILABLE:
+                      if phase != "prefix":
+                          return "listing-shape"
+                      phase = "available"
+                  elif line == INELIGIBLE:
+                      if phase != "available":
+                          return "listing-shape"
+                      phase = "ineligible"
+                  elif line.startswith((b"Available destinations", b"Ineligible destinations")):
+                      return "listing-shape"
+                  elif phase == "available":
+                      row = available_row(line)
+                      if row is None:
+                          return "listing-shape"
+                      if row[0] == "arm64":
+                          arm.append(row[1])
+                      elif row[0] == "generic":
+                          generic += 1
+                          if generic > 1:
+                              return "listing-shape"
+                  elif phase == "ineligible":
+                      if not ineligible_row(line):
+                          return "ineligible-listing-shape"
+                      ineligible += 1
+                  elif line.startswith(b"{"):
+                      return "listing-shape"
+              if phase == "prefix":
+                  return "listing-shape"
+              if phase == "ineligible" and ineligible == 0:
+                  return "ineligible-listing-shape"
+              if len(arm) > 1:
+                  return "ambiguous-arm64"
+              if not arm:
+                  return "no-eligible-arm64"
+              return "eligible-standard-arm64" if arm[0] else "nonstandard-arm64"
           
           
           if __name__ == "__main__":
-              if len(sys.argv) != 3:
-                  print("diagnostic-unavailable")
+              if len(sys.argv) != 2:
+                  print("listing-unavailable")
               else:
                   try:
-                      print(classify(stable_log(sys.argv[1]), os.fsencode(sys.argv[2])))
+                      print(classify(bounded_capture(sys.argv[1])))
                   except OSError:
-                      print("diagnostic-unavailable")
-          BUILD_FAILURE_CLASS_LITERAL_V1
-          [[ $(/usr/bin/shasum -a 256 toy_xcode_failure_class.py | /usr/bin/cut -d " " -f 1) == 9ac0f2899abb4607dc77f5b065708e29fcb0f60df18d2fb29645a729a89bb4ea ]] || hold diagnostic-parser-pin
-          # Only build-for-testing. Build CLI outcome is not native XCTest exit/raw status.
-          run_xcode -project ToySelection.xcodeproj -scheme ToySelection -configuration Debug \
-            -sdk "$sdk" -destination "$destination" -derivedDataPath "$scratch/dd" build-for-testing \
-            > "$scratch/build.log" 2>&1 || build_status=$?
-          if [[ "$build_status" != 0 ]]; then
-            diagnostic=$(clean_python "$scratch/project/toy_xcode_failure_class.py" "$scratch/build.log" "$scratch/project") || diagnostic=diagnostic-unavailable
-            case "$diagnostic" in
-              destination-unresolved|sdk-unresolved|project-or-scheme-unresolved|test-link-diagnostic|toy-enum-missing-import|toy-member-resolution|toy-module-unresolved|toy-other-source-error|multiple-diagnostics|unclassified|diagnostic-unavailable)
-                build_failure="$diagnostic" ;;
-              *) build_failure=diagnostic-unavailable ;;
-            esac
-            hold build-failed
+                      print("listing-unavailable")
+          TOY_DISCOVERY_GATE_STRICT_V2
+          [[ $(/usr/bin/shasum -a 256 toy_destination_gate.py | /usr/bin/cut -d " " -f 1) == de1acf3c01d4d116cdfd9444ee4584d7f25a08e68d3f8df335de269f47c104aa ]] || hold destination-parser-pin
+          python=/opt/homebrew/bin/python3
+          [[ -x "$python" ]] || hold metadata-interpreter
+          clean_python() {
+            /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C PATH=/usr/bin:/bin "$python" -I -B -S "$@"
+          }
+          clean_python -c 'import sys; raise SystemExit(sys.version_info[:3] != (3, 15, 3))' >/dev/null || hold metadata-interpreter
+          # Use only the documented discovery context, not build-specific flags.
+          # Observe the exact command status only after it returns. No driver
+          # inherits the command-substitution channel outside of the private log.
+          if observed_listing_status=$(
+            ulimit -f 64 || exit 125
+            exec 3> "$scratch/destinations.log" || exit 125
+            if /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C PATH=/usr/bin:/bin DEVELOPER_DIR="$dev" \
+                "$driver" -project ToySelection.xcodeproj -scheme ToySelection -showdestinations >&3 2>&3 3>&-; then
+              printf '0\n'
+            else
+              printf '%s\n' "$?"
+            fi
+          ) && [[ "$observed_listing_status" =~ ^([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$ ]]; then
+            listing_status=$observed_listing_status
+          else
+            outcome=listing-exit-not-observed
+            exit 1
           fi
-          products="$scratch/dd/Build/Products"
-          test_run=$(/usr/bin/find "$products" -type f -name '*.xctestrun' -print)
-          [[ -n "$test_run" && -f "$test_run" && ! -L "$test_run" &&
-             "$test_run" != *$'\n'* && "$test_run" == "$products/"* &&
-             $(/usr/bin/dirname "$test_run") == "$products" &&
-             $(/usr/bin/stat -f %z "$test_run") -le 131072 ]] || hold xctestrun-inventory
-          bundle=$(/usr/bin/find "$products" -type d -name '*.xctest' -print)
-          want="$products/Debug/ToySelection.xctest"
-          [[ "$bundle" == "$want" && ! -L "$products" && ! -L "$products/Debug" && ! -L "$bundle" &&
-             ! -L "$bundle/Contents" && ! -L "$bundle/Contents/MacOS" ]] || hold bundle-inventory
-          image="$bundle/Contents/MacOS/ToySelection"
-          [[ -f "$image" && ! -L "$image" && $(/usr/bin/stat -f %l "$image") == 1 &&
-             $("$dev/Toolchains/XcodeDefault.xctoolchain/usr/bin/lipo" -archs "$image") == arm64 ]] || hold bundle-architecture
-          digest() { /usr/bin/shasum -a 256 "$1" | /usr/bin/cut -d " " -f 1; }
-          image_sha=$(digest "$image")
-          metadata_receipt=$(clean_python "$scratch/project/toy_xctestrun_metadata.py" "$test_run" 2> "$scratch/metadata.log") || hold metadata-dialect-or-roster
-          [[ "$metadata_receipt" =~ ^(legacy|v2):([a-f0-9]{64})$ ]] || hold metadata-receipt
-          format=${BASH_REMATCH[1]}
-          metadata_sha=${BASH_REMATCH[2]}
-          [[ "$image_sha" =~ ^[a-f0-9]{64}$ && $(digest "$image") == "$image_sha" ]] || hold test-executable-drift
-          scope_ready=1
+          if [[ "$listing_status" != 0 ]]; then
+            outcome=listing-command-failed
+            exit 1
+          fi
+          verdict=$(clean_python "$scratch/project/toy_destination_gate.py" "$scratch/destinations.log") || verdict=listing-unavailable
+          case "$verdict" in
+            eligible-standard-arm64)
+              outcome=eligible-standard-arm64 ;;
+            listing-shape|ineligible-listing-shape|listing-unavailable|no-eligible-arm64|ambiguous-arm64|nonstandard-arm64)
+              outcome="$verdict"
+              exit 1 ;;
+            *)
+              outcome=parser-response-unrecognized
+              exit 1 ;;
+          esac
