@@ -1,129 +1,707 @@
-name: Public Windows x64 presence-only inventory
-'on':
+# Public invented fixture only. One manually selected, exact guarded build-and-metadata probe.
+name: Invented Xcode 27 metadata only
+"on":
   workflow_dispatch:
     inputs:
-      reviewed_workflow_sha:
-        description: Exact independently reviewed published workflow commit SHA
+      approved_commit:
+        description: Exact commit to be confirmed only after independent publication review
         required: true
         type: string
 permissions: {}
 jobs:
-  inventory:
-    # Public standard-runner scope only; the step binds exact strings before probes.
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'colombianh/test' && github.repository_id == '1501192751' && toJSON(github.event.repository.private) == 'false' && github.event.repository.visibility == 'public' }}
-    runs-on: windows-2025-vs2026
-    timeout-minutes: 2
+  toy:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'colombianh/test' &&
+      github.repository_id == '1501192751' &&
+      github.event.repository.private == false &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/review/xcode27-invented-build-metadata' &&
+      github.actor == 'colombianh' &&
+      inputs.approved_commit == github.sha
+    runs-on: xcode-27
+    timeout-minutes: 8
+    env:
+      APPROVED_COMMIT: ${{ inputs.approved_commit }}
     steps:
-      - name: Read local runner and presence metadata
-        shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
-        env:
-          APPROVED_REPOSITORY: 'colombianh/test'
-          APPROVED_REPOSITORY_ID: '1501192751'
-          REVIEWED_WORKFLOW_SHA: ${{ inputs.reviewed_workflow_sha }}
-          EVENT_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          EVENT_IS_PRIVATE: ${{ toJSON(github.event.repository.private) }}
-          EVENT_VISIBILITY: ${{ github.event.repository.visibility }}
+      - name: Build one invented fixture and inspect selection metadata only
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          Set-StrictMode -Version Latest
-          function Exact([string]$left, [string]$right) {
-            return [string]::Equals($left, $right, [StringComparison]::Ordinal)
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C PATH=/usr/bin:/bin
+          hold() { printf 'TOY_HOLD %s\n' "$1"; exit 1; }
+          [[ ${APPROVED_COMMIT:-} =~ ^[a-f0-9]{40}$ && ${APPROVED_COMMIT} == "${GITHUB_SHA:-}" &&
+             ${GITHUB_RUN_ATTEMPT:-} == 1 ]] || hold reviewed-dispatch
+          [[ ${RUNNER_OS:-} == macOS && ${RUNNER_ARCH:-} == ARM64 && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
+             ${ImageVersion:-} == 20261216.0451.1 && $(/usr/bin/uname -m) == arm64 &&
+             $(/usr/bin/sw_vers -productVersion) == 27.0.1 && $(/usr/bin/sw_vers -buildVersion) == 26A434 ]] || hold runner-pin
+          dev=/Applications/Xcode_27.3_Release_Candidate.app/Contents/Developer
+          plat="$dev/Platforms/MacOSX.platform/Developer"
+          sdk="$plat/SDKs/MacOSX.sdk"
+          driver="$dev/usr/bin/xcodebuild"
+          # Presence/metadata observations only, not signing, file or process custody.
+          [[ -x "$driver" && $(/usr/bin/plutil -extract ProductBuildVersion raw "$dev/../version.plist") == 27C47 &&
+             $(/usr/bin/plutil -extract CFBundleShortVersionString raw "$dev/../version.plist") == 27.3 &&
+             $(/usr/bin/plutil -extract Version raw "$sdk/SDKSettings.json") == 27.3 ]] || hold apple-toolchain-observation
+          [[ ${RUNNER_TEMP:-} =~ ^/[A-Za-z0-9_./-]+$ && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]] || hold temp-root
+          scratch=$(/usr/bin/mktemp -d "$RUNNER_TEMP/selection-toy.XXXXXXXX")
+          scope_ready=0
+          format=
+          image_sha=
+          metadata_sha=
+          cleanup() {
+            status=$?
+            trap - EXIT
+            cd / || status=1
+            case "$scratch" in
+              "$RUNNER_TEMP"/selection-toy.????????) /bin/rm -rf -- "$scratch" || status=1 ;;
+              *) status=1 ;;
+            esac
+            if [[ -e "$scratch" || -L "$scratch" ]]; then
+              printf 'TOY_METADATA_HOLD cleanup\n'
+              exit 1
+            fi
+            if [[ "$status" == 0 && "$scope_ready" == 1 ]]; then
+              printf 'TOY_XCODE27_BUILD_METADATA_ONLY build_exit=0 format=%s metadata_sha256=%s test_executable_sha256=%s selected_metadata_ids=1 tests_started=not-assessed scratch_removed=1\n' "$format" "$metadata_sha" "$image_sha"
+            else
+              [[ "$status" != 0 ]] || status=1
+            fi
+            exit "$status"
           }
-          $expectedRepo = $env:APPROVED_REPOSITORY
-          $reviewed = $env:REVIEWED_WORKFLOW_SHA
-          $default = $env:EVENT_DEFAULT_BRANCH
-          $expectedRef = 'refs/heads/main'
-          $expectedWorkflowRef = $expectedRepo + '/.github/workflows/windows-x64-presence-only.yml@' + $expectedRef
-          if ($expectedRepo -cnotmatch '\A[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\z' -or
-              $reviewed -cnotmatch '\A[0-9a-f]{40}\z' -or
-              $default -cnotmatch '\A[A-Za-z0-9_.\/-]{1,128}\z' -or
-              -not (Exact $env:GITHUB_SERVER_URL 'https://github.com') -or
-              -not (Exact $env:GITHUB_REPOSITORY $expectedRepo) -or
-              -not (Exact $env:GITHUB_REPOSITORY_ID $env:APPROVED_REPOSITORY_ID) -or
-              -not (Exact $default 'main') -or
-              -not (Exact $env:EVENT_IS_PRIVATE 'false') -or
-              -not (Exact $env:EVENT_VISIBILITY 'public') -or
-              -not (Exact $env:GITHUB_EVENT_NAME 'workflow_dispatch') -or
-              -not (Exact $env:GITHUB_REF $expectedRef) -or
-              -not (Exact $env:GITHUB_WORKFLOW_REF $expectedWorkflowRef) -or
-              -not (Exact $env:GITHUB_WORKFLOW_SHA $reviewed) -or
-              -not (Exact $env:GITHUB_SHA $reviewed) -or
-              -not (Exact $env:RUNNER_ENVIRONMENT 'github-hosted')) {
-            throw 'HOLD: exact public repository, workflow commit, or hosted run binding did not match'
-          }
-          # This binds a reviewed commit, not a one-shot permit. Each dispatch or rerun needs separate approval.
-          function Safe-Name([string]$item) {
-            if ($item -cmatch '\A[A-Za-z0-9.\-]{1,32}\z') { return $item }
-            return 'unavailable'
-          }
-          $machine = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-          $process = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
-          $kernel = [Environment]::OSVersion.Version
-          $ubr = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR
-          [ordered]@{
-            scope = 'presence-only; not provenance or permission to execute'
-            image_os = (Safe-Name $env:ImageOS)
-            image_version = (Safe-Name $env:ImageVersion)
-            runner_os = (Safe-Name $env:RUNNER_OS)
-            runner_arch = (Safe-Name $env:RUNNER_ARCH)
-            os_arch = $machine
-            process_arch = $process
-            kernel = ('{0}.{1}.{2}.{3}' -f $kernel.Major, $kernel.Minor, $kernel.Build, $ubr)
-          } | ConvertTo-Json -Compress
-          if (-not (Exact $env:RUNNER_OS 'Windows') -or -not (Exact $env:RUNNER_ARCH 'X64') -or
-              -not (Exact $machine 'X64') -or -not (Exact $process 'X64') -or
-              -not (Exact $env:ImageOS 'win25-vs2026') -or -not (Exact $env:ImageVersion '20261213.340.1') -or
-              $kernel.Major -ne 10 -or $kernel.Minor -ne 0 -or $kernel.Build -ne 26100 -or $ubr -ne 34034) {
-            throw 'HOLD: exact reviewed Windows image differs; no disk or tool paths inspected'
-          }
-          $workspaceDrive = if ($env:GITHUB_WORKSPACE -cmatch '\A([CD]):\\') { $Matches[1] } else { '' }
-          if ($workspaceDrive -eq '') { throw 'HOLD: workspace volume is not a reviewed local drive' }
-          foreach ($drive in (@('C', $workspaceDrive) | Select-Object -Unique)) {
-            $disk = [IO.DriveInfo]::new($drive + ':\')
-            if (-not $disk.IsReady -or $disk.DriveType -ne [IO.DriveType]::Fixed) {
-              throw 'HOLD: intended volume is not ready and fixed'
-            }
-            [ordered]@{
-              volume = $drive
-              format = (Safe-Name $disk.DriveFormat)
-              available_bytes = $disk.AvailableFreeSpace
-            } | ConvertTo-Json -Compress
-          }
-          function Tool-Presence([string]$tool, [string]$file, [string]$expectedVersion) {
-            $prefix = 'C:'
-            $parts = $file.Substring(3).Split('\')
-            for ($part = 0; $part -lt $parts.Length; $part++) {
-              $prefix += '\' + $parts[$part]
-              try {
-                $attr = [IO.File]::GetAttributes($prefix)
-              } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
-                return [ordered]@{ tool = $tool; status = 'not_found_at_reviewed_slot' }
+          trap cleanup EXIT
+          trap 'exit 125' HUP INT TERM
+          mkdir "$scratch"/{home,tmp,project}
+          cd "$scratch/project"
+          mkdir -p ToySelection.xcodeproj/xcshareddata/xcschemes
+          /bin/cat > 'ToyBridge.swift' <<'INVENTED_BUNDLED_XCODE_INPUT_1'
+          import ToyEnums
+          
+          public enum ToyScore {
+              public static func score(_ pigment: ToyPigment, _ face: ToyFace) -> Int {
+                  pigment == .plum && face == .east ? 23 : -1
               }
-              $isDirectory = [bool]($attr -band [IO.FileAttributes]::Directory)
-              if (($attr -band [IO.FileAttributes]::ReparsePoint) -or
-                  ($attr -band [IO.FileAttributes]::Device) -or
-                  $isDirectory -ne ($part -lt $parts.Length - 1)) {
-                throw 'HOLD: alias, device or unexpected type at reviewed local slot'
-              }
-            }
-            $meta = [IO.FileInfo]::new($file)
-            if ($meta.Length -le 0 -or $meta.Length -gt 268435456) {
-              throw 'HOLD: tool metadata size outside reviewed bounds'
-            }
-            $resource = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
-            $seen = if ([string]::IsNullOrEmpty($resource.FileVersion)) { 'unavailable' } else {
-              '{0}.{1}.{2}' -f $resource.FileMajorPart, $resource.FileMinorPart, $resource.FileBuildPart
-            }
-            return [ordered]@{
-              tool = $tool
-              status = 'present_at_reviewed_slot'
-              bytes = $meta.Length
-              version_resource = $seen
-              reported_version_matches = (Exact $seen $expectedVersion)
-            }
           }
-          $bun = Tool-Presence 'Bun' 'C:\hostedtoolcache\windows\bun\1.4.5\x64\bun.exe' '1.4.5'
-          $iscc = Tool-Presence 'ISCC' 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' '6.7.1'
-          $bun | ConvertTo-Json -Compress
-          $iscc | ConvertTo-Json -Compress
-          Write-Output 'OBSERVED_ONLY: no checkout, tool execution, signature verification, or readiness assertion'
+          INVENTED_BUNDLED_XCODE_INPUT_1
+          /bin/cat > 'ToyEnums.swift' <<'INVENTED_BUNDLED_XCODE_INPUT_2'
+          public enum ToyPigment: Equatable { case plum, amber }
+          public enum ToyFace: Equatable { case east, west }
+          INVENTED_BUNDLED_XCODE_INPUT_2
+          /bin/cat > 'ToySelection.xcodeproj/project.pbxproj' <<'INVENTED_BUNDLED_XCODE_INPUT_3'
+          // !$*UTF8*$!
+          {
+          	archiveVersion = 1;
+          	classes = {
+          	};
+          	objectVersion = 56;
+          	objects = {
+          		C71070270000000000000001 = {
+          			isa = PBXFileReference;
+          			lastKnownFileType = "sourcecode.swift";
+          			path = "ToyEnums.swift";
+          			sourceTree = SOURCE_ROOT;
+          		};
+          		C71070270000000000000002 = {
+          			isa = PBXFileReference;
+          			lastKnownFileType = "sourcecode.swift";
+          			path = "ToyBridge.swift";
+          			sourceTree = SOURCE_ROOT;
+          		};
+          		C71070270000000000000003 = {
+          			isa = PBXFileReference;
+          			lastKnownFileType = "sourcecode.swift";
+          			path = "ToyTests.swift";
+          			sourceTree = SOURCE_ROOT;
+          		};
+          		C71070270000000000000004 = {
+          			isa = PBXFileReference;
+          			explicitFileType = "archive.ar";
+          			includeInIndex = 0;
+          			path = "libToyEnums.a";
+          			sourceTree = BUILT_PRODUCTS_DIR;
+          		};
+          		C71070270000000000000005 = {
+          			isa = PBXFileReference;
+          			explicitFileType = "archive.ar";
+          			includeInIndex = 0;
+          			path = "libToyBridge.a";
+          			sourceTree = BUILT_PRODUCTS_DIR;
+          		};
+          		C71070270000000000000006 = {
+          			isa = PBXFileReference;
+          			explicitFileType = "wrapper.cfbundle";
+          			includeInIndex = 0;
+          			path = "ToySelection.xctest";
+          			sourceTree = BUILT_PRODUCTS_DIR;
+          		};
+          		C71070270000000000000007 = {
+          			isa = PBXFileReference;
+          			lastKnownFileType = "wrapper.framework";
+          			name = "XCTest.framework";
+          			path = "Platforms/MacOSX.platform/Developer/Library/Frameworks/XCTest.framework";
+          			sourceTree = DEVELOPER_DIR;
+          		};
+          		C71070270000000000000008 = {
+          			isa = XCBuildConfiguration;
+          			name = Debug;
+          			buildSettings = {
+          				PRODUCT_NAME = ToyEnums;
+          				PRODUCT_MODULE_NAME = ToyEnums;
+          				ENABLE_TESTABILITY = NO;
+          				SKIP_INSTALL = YES;
+          				DEFINES_MODULE = YES;
+          				EXECUTABLE_PREFIX = lib;
+          				MACH_O_TYPE = staticlib;
+          				SWIFT_INSTALL_OBJC_HEADER = NO;
+          			};
+          		};
+          		C71070270000000000000009 = {
+          			isa = XCConfigurationList;
+          			buildConfigurations = (
+          				C71070270000000000000008,
+          			);
+          			defaultConfigurationIsVisible = 0;
+          			defaultConfigurationName = Debug;
+          		};
+          		C7107027000000000000000A = {
+          			isa = PBXBuildFile;
+          			fileRef = C71070270000000000000001;
+          		};
+          		C7107027000000000000000B = {
+          			isa = PBXSourcesBuildPhase;
+          			buildActionMask = 2147483647;
+          			files = (
+          				C7107027000000000000000A,
+          			);
+          			runOnlyForDeploymentPostprocessing = 0;
+          		};
+          		C7107027000000000000000C = {
+          			isa = PBXFrameworksBuildPhase;
+          			buildActionMask = 2147483647;
+          			files = ();
+          			runOnlyForDeploymentPostprocessing = 0;
+          		};
+          		C7107027000000000000000D = {
+          			isa = PBXNativeTarget;
+          			name = ToyEnums;
+          			productName = ToyEnums;
+          			productReference = C71070270000000000000004;
+          			productType = "com.apple.product-type.library.static";
+          			buildConfigurationList = C71070270000000000000009;
+          			buildRules = ();
+          			dependencies = ();
+          			buildPhases = (
+          				C7107027000000000000000B,
+          				C7107027000000000000000C,
+          			);
+          		};
+          		C7107027000000000000000E = {
+          			isa = XCBuildConfiguration;
+          			name = Debug;
+          			buildSettings = {
+          				PRODUCT_NAME = ToyBridge;
+          				PRODUCT_MODULE_NAME = ToyBridge;
+          				ENABLE_TESTABILITY = YES;
+          				SKIP_INSTALL = YES;
+          				SWIFT_INCLUDE_PATHS = (
+          					"$(BUILT_PRODUCTS_DIR)",
+          				);
+          				DEFINES_MODULE = YES;
+          				EXECUTABLE_PREFIX = lib;
+          				MACH_O_TYPE = staticlib;
+          				SWIFT_INSTALL_OBJC_HEADER = NO;
+          			};
+          		};
+          		C7107027000000000000000F = {
+          			isa = XCConfigurationList;
+          			buildConfigurations = (
+          				C7107027000000000000000E,
+          			);
+          			defaultConfigurationIsVisible = 0;
+          			defaultConfigurationName = Debug;
+          		};
+          		C71070270000000000000011 = {
+          			isa = PBXContainerItemProxy;
+          			containerPortal = C71070270000000000000010;
+          			proxyType = 1;
+          			remoteGlobalIDString = C7107027000000000000000D;
+          			remoteInfo = ToyEnums;
+          		};
+          		C71070270000000000000012 = {
+          			isa = PBXTargetDependency;
+          			target = C7107027000000000000000D;
+          			targetProxy = C71070270000000000000011;
+          		};
+          		C71070270000000000000013 = {
+          			isa = PBXBuildFile;
+          			fileRef = C71070270000000000000002;
+          		};
+          		C71070270000000000000014 = {
+          			isa = PBXSourcesBuildPhase;
+          			buildActionMask = 2147483647;
+          			files = (
+          				C71070270000000000000013,
+          			);
+          			runOnlyForDeploymentPostprocessing = 0;
+          		};
+          		C71070270000000000000015 = {
+          			isa = PBXFrameworksBuildPhase;
+          			buildActionMask = 2147483647;
+          			files = ();
+          			runOnlyForDeploymentPostprocessing = 0;
+          		};
+          		C71070270000000000000016 = {
+          			isa = PBXNativeTarget;
+          			name = ToyBridge;
+          			productName = ToyBridge;
+          			productReference = C71070270000000000000005;
+          			productType = "com.apple.product-type.library.static";
+          			buildConfigurationList = C7107027000000000000000F;
+          			buildRules = ();
+          			dependencies = (
+          				C71070270000000000000012,
+          			);
+          			buildPhases = (
+          				C71070270000000000000014,
+          				C71070270000000000000015,
+          			);
+          		};
+          		C71070270000000000000017 = {
+          			isa = PBXBuildFile;
+          			fileRef = C71070270000000000000005;
+          		};
+          		C71070270000000000000018 = {
+          			isa = PBXBuildFile;
+          			fileRef = C71070270000000000000004;
+          		};
+          		C71070270000000000000019 = {
+          			isa = PBXBuildFile;
+          			fileRef = C71070270000000000000007;
+          		};
+          		C7107027000000000000001A = {
+          			isa = XCBuildConfiguration;
+          			name = Debug;
+          			buildSettings = {
+          				PRODUCT_NAME = ToySelection;
+          				PRODUCT_MODULE_NAME = ToyTests;
+          				ENABLE_TESTABILITY = NO;
+          				SKIP_INSTALL = YES;
+          				SWIFT_INCLUDE_PATHS = (
+          					"$(BUILT_PRODUCTS_DIR)",
+          				);
+          				TEST_HOST = "";
+          				BUNDLE_LOADER = "";
+          				ENABLE_TESTING_SEARCH_PATHS = YES;
+          				GENERATE_INFOPLIST_FILE = YES;
+          				PRODUCT_BUNDLE_IDENTIFIER = "org.example.invented-selection-toy";
+          			};
+          		};
+          		C7107027000000000000001B = {
+          			isa = XCConfigurationList;
+          			buildConfigurations = (
+          				C7107027000000000000001A,
+          			);
+          			defaultConfigurationIsVisible = 0;
+          			defaultConfigurationName = Debug;
+          		};
+          		C7107027000000000000001C = {
+          			isa = PBXContainerItemProxy;
+          			containerPortal = C71070270000000000000010;
+          			proxyType = 1;
+          			remoteGlobalIDString = C71070270000000000000016;
+          			remoteInfo = ToyBridge;
+          		};
+          		C7107027000000000000001D = {
+          			isa = PBXTargetDependency;
+          			target = C71070270000000000000016;
+          			targetProxy = C7107027000000000000001C;
+          		};
+          		C7107027000000000000001E = {
+          			isa = PBXContainerItemProxy;
+          			containerPortal = C71070270000000000000010;
+          			proxyType = 1;
+          			remoteGlobalIDString = C7107027000000000000000D;
+          			remoteInfo = ToyEnums;
+          		};
+          		C7107027000000000000001F = {
+          			isa = PBXTargetDependency;
+          			target = C7107027000000000000000D;
+          			targetProxy = C7107027000000000000001E;
+          		};
+          		C71070270000000000000020 = {
+          			isa = PBXBuildFile;
+          			fileRef = C71070270000000000000003;
+          		};
+          		C71070270000000000000021 = {
+          			isa = PBXSourcesBuildPhase;
+          			buildActionMask = 2147483647;
+          			files = (
+          				C71070270000000000000020,
+          			);
+          			runOnlyForDeploymentPostprocessing = 0;
+          		};
+          		C71070270000000000000022 = {
+          			isa = PBXFrameworksBuildPhase;
+          			buildActionMask = 2147483647;
+          			files = (
+          				C71070270000000000000017,
+          				C71070270000000000000018,
+          				C71070270000000000000019,
+          			);
+          			runOnlyForDeploymentPostprocessing = 0;
+          		};
+          		C71070270000000000000023 = {
+          			isa = PBXNativeTarget;
+          			name = ToyTests;
+          			productName = ToySelection;
+          			productReference = C71070270000000000000006;
+          			productType = "com.apple.product-type.bundle.unit-test";
+          			buildConfigurationList = C7107027000000000000001B;
+          			buildRules = ();
+          			dependencies = (
+          				C7107027000000000000001D,
+          				C7107027000000000000001F,
+          			);
+          			buildPhases = (
+          				C71070270000000000000021,
+          				C71070270000000000000022,
+          			);
+          		};
+          		C71070270000000000000024 = {
+          			isa = PBXGroup;
+          			name = Products;
+          			sourceTree = "<group>";
+          			children = (
+          				C71070270000000000000004,
+          				C71070270000000000000005,
+          				C71070270000000000000006,
+          			);
+          		};
+          		C71070270000000000000025 = {
+          			isa = PBXGroup;
+          			sourceTree = "<group>";
+          			children = (
+          				C71070270000000000000001,
+          				C71070270000000000000002,
+          				C71070270000000000000003,
+          				C71070270000000000000007,
+          				C71070270000000000000024,
+          			);
+          		};
+          		C71070270000000000000026 = {
+          			isa = XCBuildConfiguration;
+          			name = Debug;
+          			buildSettings = {
+          				ARCHS = arm64;
+          				ONLY_ACTIVE_ARCH = NO;
+          				SDKROOT = macosx;
+          				SUPPORTED_PLATFORMS = macosx;
+          				SWIFT_VERSION = "5.0";
+          				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+          				MACOSX_DEPLOYMENT_TARGET = "14.0";
+          				ALWAYS_SEARCH_USER_PATHS = NO;
+          				CLANG_ENABLE_MODULES = YES;
+          				CODE_SIGNING_ALLOWED = NO;
+          				CODE_SIGNING_REQUIRED = NO;
+          				CODE_SIGN_IDENTITY = "";
+          			};
+          		};
+          		C71070270000000000000027 = {
+          			isa = XCConfigurationList;
+          			buildConfigurations = (
+          				C71070270000000000000026,
+          			);
+          			defaultConfigurationIsVisible = 0;
+          			defaultConfigurationName = Debug;
+          		};
+          		C71070270000000000000010 = {
+          			isa = PBXProject;
+          			targets = (
+          				C7107027000000000000000D,
+          				C71070270000000000000016,
+          				C71070270000000000000023,
+          			);
+          			productRefGroup = C71070270000000000000024;
+          			mainGroup = C71070270000000000000025;
+          			buildConfigurationList = C71070270000000000000027;
+          			developmentRegion = en;
+          			knownRegions = (
+          				en,
+          				Base,
+          			);
+          			compatibilityVersion = "Xcode 14.0";
+          			attributes = {
+          				BuildIndependentTargetsInParallel = NO;
+          			};
+          			hasScannedForEncodings = 0;
+          			projectDirPath = "";
+          			projectRoot = "";
+          		};
+          	};
+          	rootObject = C71070270000000000000010;
+          }
+          INVENTED_BUNDLED_XCODE_INPUT_3
+          /bin/cat > 'ToySelection.xcodeproj/xcshareddata/xcschemes/ToySelection.xcscheme' <<'INVENTED_BUNDLED_XCODE_INPUT_4'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <Scheme version="1.7">
+            <BuildAction parallelizeBuildables="NO" buildImplicitDependencies="NO">
+              <BuildActionEntries>
+                <BuildActionEntry buildForTesting="YES" buildForRunning="NO" buildForProfiling="NO" buildForArchiving="NO" buildForAnalyzing="NO">
+                  <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="C7107027000000000000000D" BuildableName="libToyEnums.a" BlueprintName="ToyEnums" ReferencedContainer="container:ToySelection.xcodeproj" />
+                </BuildActionEntry>
+                <BuildActionEntry buildForTesting="YES" buildForRunning="NO" buildForProfiling="NO" buildForArchiving="NO" buildForAnalyzing="NO">
+                  <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="C71070270000000000000016" BuildableName="libToyBridge.a" BlueprintName="ToyBridge" ReferencedContainer="container:ToySelection.xcodeproj" />
+                </BuildActionEntry>
+                <BuildActionEntry buildForTesting="YES" buildForRunning="NO" buildForProfiling="NO" buildForArchiving="NO" buildForAnalyzing="NO">
+                  <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="C71070270000000000000023" BuildableName="ToySelection.xctest" BlueprintName="ToyTests" ReferencedContainer="container:ToySelection.xcodeproj" />
+                </BuildActionEntry>
+              </BuildActionEntries>
+            </BuildAction>
+            <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.PosixSpawn" shouldUseLaunchSchemeArgsEnv="NO" codeCoverageEnabled="NO">
+              <Testables>
+                <TestableReference skipped="NO" parallelizable="NO" useTestSelectionWhitelist="YES">
+                  <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="C71070270000000000000023" BuildableName="ToySelection.xctest" BlueprintName="ToyTests" ReferencedContainer="container:ToySelection.xcodeproj" />
+                  <SelectedTests>
+                    <Test Identifier="ToySelectionTests/testContextualMembers" />
+                  </SelectedTests>
+                </TestableReference>
+              </Testables>
+            </TestAction>
+          </Scheme>
+          INVENTED_BUNDLED_XCODE_INPUT_4
+          /bin/cat > 'ToyTests.swift' <<'INVENTED_BUNDLED_XCODE_INPUT_5'
+          import XCTest
+          @testable import ToyBridge
+          
+          final class ToySelectionTests: XCTestCase {
+              func testContextualMembers() {
+                  XCTAssertEqual(ToyScore.score(.plum, .east), 23)
+              }
+          
+              func testUnselectedSentinel() {
+                  XCTFail("TOY_UNSELECTED_SENTINEL_RAN")
+              }
+          }
+          INVENTED_BUNDLED_XCODE_INPUT_5
+          [[ $(/usr/bin/shasum -a 256 "ToyBridge.swift" | /usr/bin/cut -d " " -f 1) == bde083f5a3ec743ee54791012443c3137150cfe9e0a28b9ae48c3f104842ea05 ]] || hold inputs
+          [[ $(/usr/bin/shasum -a 256 "ToyEnums.swift" | /usr/bin/cut -d " " -f 1) == b37aa2512fc28dbaf4172acb7ec1d3e658d5584299697c910ecfe23ff609299b ]] || hold inputs
+          [[ $(/usr/bin/shasum -a 256 "ToySelection.xcodeproj/project.pbxproj" | /usr/bin/cut -d " " -f 1) == 2b411f2a7b4fb60d30d67ef2ee564fbcf5dd5b850bf68c94dad8c49c7e3161a1 ]] || hold inputs
+          [[ $(/usr/bin/shasum -a 256 "ToySelection.xcodeproj/xcshareddata/xcschemes/ToySelection.xcscheme" | /usr/bin/cut -d " " -f 1) == 87ae0ad35a2516b65278cfcf132a425e1f9d3df5b3a223a56b2385071cf4f9ef ]] || hold inputs
+          [[ $(/usr/bin/shasum -a 256 "ToyTests.swift" | /usr/bin/cut -d " " -f 1) == 87807f510754b80046a549117d034ad538055ad236bb1b4de556c13f9503f86c ]] || hold inputs
+          run_xcode() {
+            /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C PATH=/usr/bin:/bin     DEVELOPER_DIR="$dev" "$driver" "$@"
+          }
+          destination=platform=macOS,arch=arm64,variant=macOS
+          /bin/cat > 'toy_xctestrun_metadata.py' <<'METADATA_REVIEWER_LITERAL_V3'
+          """Disarmed, invented project metadata only. No test, subprocess, or bundle execution."""
+          from hashlib import sha256
+          import os
+          import plistlib
+          import re
+          import stat
+          import sys
+          
+          CAP = 131072
+          META = "__xctestrun_metadata__"
+          V2 = "TestConfigurations"
+          TARGET = "ToyTests"
+          CASE = "ToySelectionTests/testContextualMembers"
+          BUNDLE = "__TESTROOT__/Debug/ToySelection.xctest"
+          APPLE_XCTEST = "/Applications/Xcode_27.3_Release_Candidate.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Xcode/Agents/xctest"
+          APPLE_XCTEST_PLACEHOLDER = "__PLATFORMS__/MacOSX.platform/Developer/Library/Xcode/Agents/xctest"
+          EXPECTED_PRODUCTS = {
+              "__TESTROOT__/Debug/ToySelection.xctest",
+              "__TESTROOT__/Debug/libToyBridge.a",
+              "__TESTROOT__/Debug/libToyEnums.a",
+          }
+          
+          
+          class Refused(ValueError):
+              pass
+          
+          
+          class UniqueDict(dict):
+              def __setitem__(self, key, value):
+                  require(type(key) is str and key not in self, "duplicate-key")
+                  super().__setitem__(key, value)
+          
+          
+          def require(condition, gate):
+              if not condition:
+                  raise Refused(gate)
+          
+          
+          def shape(node, required, optional=(), gate="schema"):
+              require(isinstance(node, dict), gate)
+              actual = set(node)
+              required, optional = set(required), set(optional)
+              require(required <= actual <= required | optional, gate)
+          
+          
+          def name(value):
+              return type(value) is str and re.fullmatch(r"[ -~]{1,80}", value) is not None
+          
+          
+          def version(meta, want):
+              shape(meta, {"FormatVersion"}, gate="format-version")
+              v = meta["FormatVersion"]
+              require(type(v) is int and v == want, "format-version")
+          
+          
+          def extract(doc):
+              require(isinstance(doc, dict), "root")
+              if V2 in doc:
+                  shape(doc, {META, V2}, {"TestPlan", "CodeCoverageBuildableInfos"}, "v2-root")
+                  version(doc[META], 2)
+                  if "TestPlan" in doc:
+                      plan = doc["TestPlan"]
+                      shape(plan, {"Name"}, {"IsDefault"}, "v2-test-plan")
+                      require(name(plan["Name"]) and type(plan.get("IsDefault", True)) is bool, "v2-test-plan")
+                  if "CodeCoverageBuildableInfos" in doc:
+                      require(type(doc["CodeCoverageBuildableInfos"]) is list and not doc["CodeCoverageBuildableInfos"],
+                              "code-coverage")
+                  confs = doc[V2]
+                  require(type(confs) is list and len(confs) == 1, "v2-config-count")
+                  conf = confs[0]
+                  shape(conf, {"Name", "TestTargets"}, {"IsEnabled"}, "v2-config")
+                  require(name(conf["Name"]) and conf.get("IsEnabled", True) is True, "v2-config")
+                  targets = conf["TestTargets"]
+                  require(type(targets) is list and len(targets) == 1, "v2-target-count")
+                  return "v2", targets[0]
+              shape(doc, {TARGET}, {META}, "legacy-root")
+              if META in doc:
+                  version(doc[META], 1)
+              return "legacy", doc[TARGET]
+          
+          
+          def verify_target(dialect, entry):
+              required = {"TestBundlePath", "TestHostPath", "OnlyTestIdentifiers"}
+              if dialect == "v2":
+                  required.add("BlueprintName")
+              extra = {"BlueprintName", "ProductModuleName", "SkipTestIdentifiers", "DependentProductPaths",
+                       "TestingEnvironmentVariables", "EnvironmentVariables", "CommandLineArguments",
+                       "SystemAttachmentLifetime", "UserAttachmentLifetime", "TestHostBundleIdentifier",
+                       "IsUITestBundle", "IsAppHostedTestBundle", "IsXCTRunnerHostedTestBundle"}
+              shape(entry, required, extra, "test-target")
+              require(entry.get("BlueprintName", TARGET) == TARGET and entry.get("ProductModuleName", TARGET) == TARGET,
+                      "target-name")
+              require(type(entry["TestBundlePath"]) is str and entry["TestBundlePath"] == BUNDLE, "test-bundle")
+              host = entry["TestHostPath"]
+              require(type(host) is str and host in (APPLE_XCTEST, APPLE_XCTEST_PLACEHOLDER), "apple-xctest-host")
+              if "TestHostBundleIdentifier" in entry:
+                  require(name(entry["TestHostBundleIdentifier"]), "opaque-host-bundle-id")
+              for k in ("IsUITestBundle", "IsAppHostedTestBundle", "IsXCTRunnerHostedTestBundle"):
+                  require(entry.get(k, False) is False, "non-app-host")
+              ids = entry["OnlyTestIdentifiers"]
+              require(type(ids) is list and len(ids) == 1 and type(ids[0]) is str and ids[0] == CASE, "selected-identifiers")
+              skipped = entry.get("SkipTestIdentifiers", [])
+              require(type(skipped) is list and len(skipped) == 0, "skip-identifiers")
+              products = entry.get("DependentProductPaths", [])
+              require(type(products) is list and all(type(x) is str and x in EXPECTED_PRODUCTS for x in products)
+                      and len(set(products)) == len(products), "dependent-products")
+              # These parameters are not used: no test invocation exists. Bound known
+              # ordinary generated metadata while failing closed on extra launch fields.
+              for k in ("TestingEnvironmentVariables", "EnvironmentVariables"):
+                  env = entry.get(k, {})
+                  require(isinstance(env, dict) and len(env) <= 24 and all(name(a) and type(b) is str and len(b) <= 1024
+                           for a, b in env.items()), "opaque-environment")
+              args = entry.get("CommandLineArguments", [])
+              require(type(args) is list and len(args) == 0, "no-test-arguments")
+              for k in ("SystemAttachmentLifetime", "UserAttachmentLifetime"):
+                  if k in entry:
+                      require(entry[k] in ("keepAlways", "deleteOnSuccess", "keepNever"), "attachment-shape")
+              return dialect
+          
+          
+          def classify(raw):
+              require(type(raw) is bytes and 0 < len(raw) <= CAP, "input-size")
+              require(raw.startswith(b"bplist00") or raw.startswith(b"<?xml"), "input-header")
+              if raw.startswith(b"<?xml"):
+                  # Standard Apple PUBLIC plist DTD header is allowed as declaration,
+                  # but no custom entity or internal subset.
+                  require(b"<!ENTITY" not in raw and b"[" not in raw.split(b"<plist", 1)[0], "xml-entities")
+              try:
+                  doc = plistlib.loads(raw, dict_type=UniqueDict)
+              except Refused:
+                  raise
+              except (plistlib.InvalidFileException, ValueError, TypeError, OverflowError, RecursionError, IndexError):
+                  raise Refused("plist-decode") from None
+              dialect, target = extract(doc)
+              return verify_target(dialect, target)
+          
+          
+          def regular_input(path):
+              flag = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+              fd = os.open(path, flag)
+              try:
+                  first = os.fstat(fd)
+                  require(stat.S_ISREG(first.st_mode) and first.st_nlink == 1 and 0 < first.st_size <= CAP, "file-identity")
+                  data = bytearray()
+                  while len(data) <= CAP:
+                      block = os.read(fd, min(8192, CAP + 1 - len(data)))
+                      if not block:
+                          break
+                      data.extend(block)
+                  last = os.fstat(fd)
+                  named = os.stat(path, follow_symlinks=False)
+                  ident = lambda x: (x.st_dev, x.st_ino, x.st_mode, x.st_uid, x.st_nlink, x.st_size, x.st_mtime_ns, x.st_ctime_ns)
+                  require(ident(first) == ident(last) == ident(named) and len(data) == first.st_size, "file-identity")
+                  return bytes(data)
+              finally:
+                  os.close(fd)
+          
+          
+          def classify_input(path):
+              # The digest names the immutable bytes passed to the classifier, not a
+              # subsequent read of the name or an independently observed file handle.
+              raw = regular_input(path)
+              dialect = classify(raw)
+              return dialect + ":" + sha256(raw).hexdigest()
+          
+          
+          if __name__ == "__main__":
+              try:
+                  require(len(sys.argv) == 2, "argv")
+                  print(classify_input(sys.argv[1]))
+              except (Refused, OSError) as exc:
+                  gate = exc.args[0] if isinstance(exc, Refused) else "file-identity"
+                  print("TOY_METADATA_HOLD " + gate, file=sys.stderr)
+                  sys.exit(78)
+          METADATA_REVIEWER_LITERAL_V3
+          [[ $(/usr/bin/shasum -a 256 toy_xctestrun_metadata.py | /usr/bin/cut -d " " -f 1) == 345d6cd9a15a476b7f94169e161d5bcf78edd7e43da0033617b9a136a9a0b99a ]] || hold metadata-parser-pin
+          python=/opt/homebrew/bin/python3
+          [[ -x "$python" ]] || hold metadata-interpreter
+          # This published image documents 3.15.3; path/version checked, never discovered or substituted.
+          clean_python() {
+            /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C PATH=/usr/bin:/bin     "$python" -I -B -S "$@"
+          }
+          clean_python -c 'import sys; raise SystemExit(sys.version_info[:3] != (3, 15, 3))' || hold metadata-interpreter
+          [[ ! -e "$scratch/dd" && ! -L "$scratch/dd" &&
+             -x "$plat/Library/Xcode/Agents/xctest" ]] || hold fresh-build-roots
+          # Only build-for-testing. Build CLI outcome is not native XCTest exit/raw status.
+          build_status=0
+          run_xcode -project ToySelection.xcodeproj -scheme ToySelection -configuration Debug \
+            -sdk "$sdk" -destination "$destination" -derivedDataPath "$scratch/dd" build-for-testing \
+            > "$scratch/build.log" 2>&1 || build_status=$?
+          [[ "$build_status" == 0 ]] || hold build-or-contextual-import
+          products="$scratch/dd/Build/Products"
+          test_run=$(/usr/bin/find "$products" -type f -name '*.xctestrun' -print)
+          [[ -n "$test_run" && -f "$test_run" && ! -L "$test_run" &&
+             "$test_run" != *$'\n'* && "$test_run" == "$products/"* &&
+             $(/usr/bin/dirname "$test_run") == "$products" &&
+             $(/usr/bin/stat -f %z "$test_run") -le 131072 ]] || hold xctestrun-inventory
+          bundle=$(/usr/bin/find "$products" -type d -name '*.xctest' -print)
+          want="$products/Debug/ToySelection.xctest"
+          [[ "$bundle" == "$want" && ! -L "$products" && ! -L "$products/Debug" && ! -L "$bundle" &&
+             ! -L "$bundle/Contents" && ! -L "$bundle/Contents/MacOS" ]] || hold bundle-inventory
+          image="$bundle/Contents/MacOS/ToySelection"
+          [[ -f "$image" && ! -L "$image" && $(/usr/bin/stat -f %l "$image") == 1 &&
+             $("$dev/Toolchains/XcodeDefault.xctoolchain/usr/bin/lipo" -archs "$image") == arm64 ]] || hold bundle-architecture
+          digest() { /usr/bin/shasum -a 256 "$1" | /usr/bin/cut -d " " -f 1; }
+          image_sha=$(digest "$image")
+          metadata_receipt=$(clean_python "$scratch/project/toy_xctestrun_metadata.py" "$test_run" 2> "$scratch/metadata.log") || hold metadata-dialect-or-roster
+          [[ "$metadata_receipt" =~ ^(legacy|v2):([a-f0-9]{64})$ ]] || hold metadata-receipt
+          format=${BASH_REMATCH[1]}
+          metadata_sha=${BASH_REMATCH[2]}
+          [[ "$image_sha" =~ ^[a-f0-9]{64}$ && $(digest "$image") == "$image_sha" ]] || hold test-executable-drift
+          scope_ready=1
