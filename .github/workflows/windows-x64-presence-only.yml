@@ -16,7 +16,7 @@ jobs:
       github.repository_id == '1501192751' &&
       github.event.repository.private == false &&
       github.event.repository.visibility == 'public' &&
-      github.ref == 'refs/heads/review/xcode27-invented-destination-discovery' &&
+      github.ref == 'refs/heads/review/xcode27-invented-discovery-raw-wait' &&
       github.actor == 'colombianh' &&
       inputs.approved_commit == github.sha
     runs-on: xcode-27
@@ -57,18 +57,25 @@ jobs:
           scratch=$(/usr/bin/mktemp -d "$temp_physical/selection-discovery.XXXXXXXX")
           scratch_id=$(/usr/bin/stat -f '%d:%i' "$scratch") || hold scratch-stat
           listing_status=not-observed
+          listing_termination=not-observed
+          process_cleanup=no-child
+          preserve_scratch=0
           outcome=not-assessed
           cleanup() {
             status=$?
             trap - EXIT
             cd / || status=1
+            if [[ "$preserve_scratch" == 1 ]]; then
+              printf 'TOY_DESTINATION_DISCOVERY_ONLY showdestinations_command_exit=%s termination=%s outcome=%s context=project-scheme-defaults process_cleanup=unverified scratch_removed=0\n' "$listing_status" "$listing_termination" "$outcome"
+              exit 1
+            fi
             case "$scratch" in
               "$temp_physical"/selection-discovery.????????)
                 if [[ -d "$scratch" && ! -L "$scratch" &&
                       $(/usr/bin/stat -f '%d:%i' "$temp_physical") == "$temp_id" &&
                       $(/usr/bin/stat -f '%d:%i' "$scratch") == "$scratch_id" ]] &&
                    /bin/rm -rf -- "$scratch" && [[ ! -e "$scratch" && ! -L "$scratch" ]]; then
-                  printf 'TOY_DESTINATION_DISCOVERY_ONLY showdestinations_command_exit=%s outcome=%s context=project-scheme-defaults scratch_removed=1\n' "$listing_status" "$outcome"
+                  printf 'TOY_DESTINATION_DISCOVERY_ONLY showdestinations_command_exit=%s termination=%s outcome=%s context=project-scheme-defaults process_cleanup=%s scratch_removed=1\n' "$listing_status" "$listing_termination" "$outcome" "$process_cleanup"
                 else
                   hold scratch-removal-unverified
                 fi ;;
@@ -498,12 +505,15 @@ jobs:
           [[ $(/usr/bin/shasum -a 256 "ToySelection.xcodeproj/project.pbxproj" | /usr/bin/cut -d " " -f 1) == 2b411f2a7b4fb60d30d67ef2ee564fbcf5dd5b850bf68c94dad8c49c7e3161a1 ]] || hold inputs
           [[ $(/usr/bin/shasum -a 256 "ToySelection.xcodeproj/xcshareddata/xcschemes/ToySelection.xcscheme" | /usr/bin/cut -d " " -f 1) == 87ae0ad35a2516b65278cfcf132a425e1f9d3df5b3a223a56b2385071cf4f9ef ]] || hold inputs
           [[ $(/usr/bin/shasum -a 256 "ToyTests.swift" | /usr/bin/cut -d " " -f 1) == 87807f510754b80046a549117d034ad538055ad236bb1b4de556c13f9503f86c ]] || hold inputs
-          /bin/cat > 'toy_destination_gate.py' <<'TOY_DISCOVERY_GATE_STRICT_V2'
-          """One invented scheme; emit literal shape verdicts, never any listing bytes."""
+          /bin/cat > 'toy_destination_gate.py' <<'TOY_DISCOVERY_RAW_WAIT_V4'
+          """Invented scheme: one bounded parent pipe; publish enums and status only."""
+          import errno
           import os
           import re
-          import stat
+          import selectors
+          import signal
           import sys
+          import time
           
           CAP = 65536
           AVAILABLE = b'Available destinations for the "ToySelection" scheme:'
@@ -511,23 +521,6 @@ jobs:
           ROW_KEYS = {b"platform", b"arch", b"variant", b"id", b"name"}
           CONCRETE_ID = re.compile(rb"(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{16}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
           GENERIC_ID = b"dvtdevice-DVTMacOSDevicePlaceholder-macos:placeholder"
-          
-          
-          def bounded_capture(path):
-              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-              try:
-                  start = os.fstat(fd)
-                  if not stat.S_ISREG(start.st_mode) or start.st_nlink != 1 or not 0 < start.st_size <= CAP:
-                      return None
-                  with os.fdopen(fd, "rb", closefd=False) as stream:
-                      raw = stream.read(CAP + 1)
-                  end = os.fstat(fd)
-                  if (len(raw) != start.st_size or start.st_size != end.st_size or
-                          start.st_mtime_ns != end.st_mtime_ns or start.st_ctime_ns != end.st_ctime_ns):
-                      return None
-                  return raw
-              finally:
-                  os.close(fd)
           
           
           def available_row(line):
@@ -629,52 +622,268 @@ jobs:
               return "eligible-standard-arm64" if arm[0] else "nonstandard-arm64"
           
           
-          if __name__ == "__main__":
-              if len(sys.argv) != 2:
-                  print("listing-unavailable")
-              else:
+          
+          DRIVER_ROOT = "/Applications/Xcode_27.3_Release_Candidate.app/Contents/Developer"
+          DRIVER = DRIVER_ROOT + "/usr/bin/xcodebuild"
+          DISCOVERY = (DRIVER, "-project", "ToySelection.xcodeproj", "-scheme", "ToySelection", "-showdestinations")
+          TIME_LIMIT = 45.0
+          REAP_LIMIT = 3.0
+          TICK = 0.25
+          
+          
+          
+          class CaptureStop(Exception):
+              pass
+          
+          
+          class CustodyLost(Exception):
+              pass
+          
+          
+          def check_time(deadline, cancelled):
+              if cancelled():
+                  raise CaptureStop("capture-interrupted")
+              remaining = deadline - time.monotonic()
+              if remaining <= 0:
+                  raise CaptureStop("capture-timeout")
+              return min(remaining, TICK)
+          
+          
+          def collect(readfd, deadline, cancelled):
+              data = bytearray()
+              overflow = False
+              os.set_blocking(readfd, False)
+              with selectors.DefaultSelector() as selector:
+                  selector.register(readfd, selectors.EVENT_READ)
+                  while True:
+                      if not selector.select(check_time(deadline, cancelled)):
+                          continue
+                      check_time(deadline, cancelled)
+                      try:
+                          block = os.read(readfd, 8192)
+                      except BlockingIOError:
+                          continue
+                      if not block:
+                          break
+                      room = CAP - len(data)
+                      if len(block) > room:
+                          overflow = True
+                      data.extend(block[:room])
+              return bytes(data), overflow
+          
+          
+          def peek(pid):
+              try:
+                  row = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+              except (OSError, ChildProcessError) as err:
+                  raise CustodyLost from err
+              if row is not None and (row.si_pid != pid or row.si_signo != signal.SIGCHLD or
+                                      row.si_code not in (os.CLD_EXITED, os.CLD_KILLED, os.CLD_DUMPED)):
+                  raise CustodyLost
+              return row
+          
+          
+          def raw_nohang(pid):
+              try:
+                  seen, status = os.waitpid(pid, os.WNOHANG)
+              except (OSError, ChildProcessError) as err:
+                  raise CustodyLost from err
+              if seen == 0 and status == 0:
+                  return None
+              if seen != pid or type(status) is not int or not 0 <= status <= 0xffff:
+                  raise CustodyLost
+              if os.WIFEXITED(status):
+                  return (os.WEXITSTATUS(status), os.CLD_EXITED)
+              if os.WIFSIGNALED(status):
+                  return (-os.WTERMSIG(status), os.CLD_DUMPED if os.WCOREDUMP(status) else os.CLD_KILLED)
+              raise CustodyLost
+          
+          
+          def reap_verified(pid, row):
+              raw = raw_nohang(pid)
+              expected = row.si_status if row.si_code == os.CLD_EXITED else -row.si_status
+              if raw != (expected, row.si_code):
+                  raise CustodyLost
+              return raw[0]
+          
+          
+          def wait_owned(pid, deadline, cancelled):
+              while True:
+                  tick = check_time(deadline, cancelled)
+                  row = peek(pid)
+                  if row is not None:
+                      # Don't turn a boundary completion into success; leave the child
+                      # unreaped for the bounded cleanup, which reports timeout instead.
+                      check_time(deadline, cancelled)
+                      return reap_verified(pid, row)
+                  time.sleep(tick)
+          
+          
+          def stop_owned(pid):
+              # WNOWAIT never releases the PID. Exact raw wait distinguishes a child
+              # that became terminal just before cutoff from a still-live owned child.
+              row = peek(pid)
+              if row is not None:
+                  return reap_verified(pid, row), "direct-child-reaped"
+              raw = raw_nohang(pid)
+              if raw is not None:
+                  return raw[0], "direct-child-reaped"
+              try:
+                  if os.getsid(pid) != pid or os.getpgid(pid) != pid:
+                      raise CustodyLost
+              except OSError as err:
+                  raise CustodyLost from err
+              row = peek(pid)
+              if row is not None:
+                  return reap_verified(pid, row), "direct-child-reaped"
+              # No other waiter exists. If the checked leader exits here, the still
+              # unreaped PID remains reserved by this exact child. Never retry a signal.
+              try:
+                  os.killpg(pid, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              except OSError as err:
+                  raise CustodyLost from err
+              try:
+                  return wait_owned(pid, time.monotonic() + REAP_LIMIT, lambda: False), "direct-child-reaped"
+              except CaptureStop:
+                  return None, "unverified"
+          
+          
+          def spawn_actions(reader, writer):
+              if min(reader, writer) <= 2 or any(os.get_inheritable(fd) for fd in (reader, writer)):
+                  raise CustodyLost
+              actions = [(os.POSIX_SPAWN_OPEN, 0, "/dev/null", os.O_RDONLY, 0),
+                         (os.POSIX_SPAWN_DUP2, writer, 1), (os.POSIX_SPAWN_DUP2, writer, 2),
+                         (os.POSIX_SPAWN_CLOSE, reader), (os.POSIX_SPAWN_CLOSE, writer)]
+              names = os.listdir("/dev/fd")
+              if len(names) > 256 or any(not re.fullmatch(r"[0-9]{1,8}", name) for name in names):
+                  raise CustodyLost
+              for fd in sorted({int(name) for name in names} - {0, 1, 2, reader, writer}):
                   try:
-                      print(classify(bounded_capture(sys.argv[1])))
-                  except OSError:
-                      print("listing-unavailable")
-          TOY_DISCOVERY_GATE_STRICT_V2
-          [[ $(/usr/bin/shasum -a 256 toy_destination_gate.py | /usr/bin/cut -d " " -f 1) == de1acf3c01d4d116cdfd9444ee4584d7f25a08e68d3f8df335de269f47c104aa ]] || hold destination-parser-pin
+                      inherited = os.get_inheritable(fd)
+                  except OSError as err:
+                      # The directory descriptor used by listdir may already be closed.
+                      if err.errno != errno.EBADF:
+                          raise
+                      continue
+                  if inherited:
+                      actions.append((os.POSIX_SPAWN_CLOSE, fd))
+              return actions
+          
+          
+          def observe(scratch, cancelled):
+              if (not re.fullmatch(r"/[A-Za-z0-9_./-]+/selection-discovery\.[A-Za-z0-9]{8}", scratch) or
+                      os.getcwd() != scratch + "/project"):
+                  return None, "capture-scope", "no-child"
+              if cancelled():
+                  return None, "capture-interrupted", "no-child"
+              required = ("waitid", "P_PID", "WEXITED", "WNOWAIT", "WNOHANG", "WCOREDUMP",
+                          "CLD_EXITED", "CLD_KILLED", "CLD_DUMPED", "posix_spawn")
+              if any(not hasattr(os, k) for k in required):
+                  return None, "capture-custody-unsupported", "no-child"
+              try:
+                  # CPython/Darwin installs SIG_DFL via sigaction without SA_NOCLDWAIT.
+                  # This is the dedicated single-thread waiter and creates only one child.
+                  signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+                  if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+                      raise CustodyLost
+                  readfd, writefd = os.pipe()
+              except (CustodyLost, OSError, ValueError):
+                  return None, "capture-custody-unsupported", "no-child"
+              try:
+                  try:
+                      actions = spawn_actions(readfd, writefd)
+                  except (CustodyLost, OSError, ValueError):
+                      return None, "capture-custody-unsupported", "no-child"
+                  if cancelled():
+                      return None, "capture-interrupted", "no-child"
+                  env = {"HOME": scratch + "/home", "TMPDIR": scratch + "/tmp", "LC_ALL": "C",
+                         "PATH": "/usr/bin:/bin", "DEVELOPER_DIR": DRIVER_ROOT}
+                  deadline = time.monotonic() + TIME_LIMIT
+                  try:
+                      pid = os.posix_spawn(DRIVER, DISCOVERY, env, file_actions=actions, setsid=True,
+                                           setsigdef=(signal.SIGCHLD, signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
+                  except (OSError, ValueError, NotImplementedError):
+                      return None, "capture-start-failed", "unverified"
+                  finally:
+                      os.close(writefd)
+                      writefd = None
+                  if type(pid) is not int or pid <= 1 or pid in (os.getpid(), os.getpgrp(), os.getsid(0)):
+                      return None, "capture-custody-lost", "unverified"
+                  try:
+                      data, overflow = collect(readfd, deadline, cancelled)
+                      code = wait_owned(pid, deadline, cancelled)
+                  except CustodyLost:
+                      # Includes ECHILD: not waitable, never treat as success or signal.
+                      return None, "capture-custody-lost", "unverified"
+                  except (CaptureStop, OSError, ValueError) as err:
+                      outcome = str(err) if isinstance(err, CaptureStop) else "capture-error"
+                      try:
+                          code, state = stop_owned(pid)
+                      except CustodyLost:
+                          return None, "capture-custody-lost", "unverified"
+                      return code, outcome, state
+                  if cancelled():
+                      outcome = "capture-interrupted"
+                  elif time.monotonic() >= deadline:
+                      outcome = "capture-timeout"
+                  elif overflow:
+                      outcome = "capture-overflow"
+                  elif code != 0:
+                      outcome = "listing-command-failed"
+                  else:
+                      outcome = classify(data)
+                  return code, outcome, "direct-child-reaped"
+              finally:
+                  if writefd is not None:
+                      os.close(writefd)
+                  os.close(readfd)
+          
+          
+          def receipt(code, outcome, state):
+              if code is None:
+                  return "not-observed:not-observed:" + outcome + ":" + state
+              if code < 0:
+                  return str(128 - code) + ":signaled:" + outcome + ":" + state
+              return str(code) + ":exited:" + outcome + ":" + state
+          
+          
+          if __name__ == "__main__":
+              interrupted = False
+          
+              def request_stop(_signum, _frame):
+                  global interrupted
+                  interrupted = True
+          
+              for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                  signal.signal(signum, request_stop)
+              if len(sys.argv) != 2:
+                  print(receipt(None, "capture-scope", "no-child"))
+              else:
+                  print(receipt(*observe(sys.argv[1], lambda: interrupted)))
+          TOY_DISCOVERY_RAW_WAIT_V4
+          [[ $(/usr/bin/shasum -a 256 toy_destination_gate.py | /usr/bin/cut -d " " -f 1) == 1a384a4d62739064749bb49e5b5e347d73d4c767cd59c55dfd1e08f23a4d54d3 ]] || hold destination-parser-pin
           python=/opt/homebrew/bin/python3
           [[ -x "$python" ]] || hold metadata-interpreter
           clean_python() {
             /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C PATH=/usr/bin:/bin "$python" -I -B -S "$@"
           }
           clean_python -c 'import sys; raise SystemExit(sys.version_info[:3] != (3, 15, 3))' >/dev/null || hold metadata-interpreter
-          # Use only the documented discovery context, not build-specific flags.
-          # Observe the exact command status only after it returns. No driver
-          # inherits the command-substitution channel outside of the private log.
-          if observed_listing_status=$(
-            ulimit -f 64 || exit 125
-            exec 3> "$scratch/destinations.log" || exit 125
-            if /usr/bin/env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C PATH=/usr/bin:/bin DEVELOPER_DIR="$dev" \
-                "$driver" -project ToySelection.xcodeproj -scheme ToySelection -showdestinations >&3 2>&3 3>&-; then
-              printf '0\n'
-            else
-              printf '%s\n' "$?"
-            fi
-          ) && [[ "$observed_listing_status" =~ ^([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$ ]]; then
-            listing_status=$observed_listing_status
+          # Parents keep only a bounded in-memory pipe prefix; no inherited Xcode file limit.
+          preserve_scratch=1
+          process_cleanup=unverified
+          outcome=capture-receipt-unavailable
+          if capture_receipt=$(clean_python "$scratch/project/toy_destination_gate.py" "$scratch") &&
+             [[ "$capture_receipt" =~ ^(not-observed|[0-9]{1,3}):(not-observed|exited|signaled):(eligible-standard-arm64|listing-shape|ineligible-listing-shape|listing-unavailable|no-eligible-arm64|ambiguous-arm64|nonstandard-arm64|listing-command-failed|capture-timeout|capture-interrupted|capture-overflow|capture-scope|capture-start-failed|capture-error|capture-custody-lost|capture-custody-unsupported):(direct-child-reaped|no-child|unverified)$ ]]; then
+            listing_status=${BASH_REMATCH[1]}
+            listing_termination=${BASH_REMATCH[2]}
+            outcome=${BASH_REMATCH[3]}
+            process_cleanup=${BASH_REMATCH[4]}
           else
-            outcome=listing-exit-not-observed
             exit 1
           fi
-          if [[ "$listing_status" != 0 ]]; then
-            outcome=listing-command-failed
-            exit 1
-          fi
-          verdict=$(clean_python "$scratch/project/toy_destination_gate.py" "$scratch/destinations.log") || verdict=listing-unavailable
-          case "$verdict" in
-            eligible-standard-arm64)
-              outcome=eligible-standard-arm64 ;;
-            listing-shape|ineligible-listing-shape|listing-unavailable|no-eligible-arm64|ambiguous-arm64|nonstandard-arm64)
-              outcome="$verdict"
-              exit 1 ;;
-            *)
-              outcome=parser-response-unrecognized
-              exit 1 ;;
-          esac
+          [[ "$process_cleanup" != unverified ]] || exit 1
+          preserve_scratch=0
+          [[ "$listing_status" == 0 && "$listing_termination" == exited &&
+             "$outcome" == eligible-standard-arm64 && "$process_cleanup" == direct-child-reaped ]] || exit 1
