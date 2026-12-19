@@ -1,4 +1,4 @@
-name: Public Windows installed Inno version readback only
+name: Public Windows installed Inno sidecar existence only
 'on':
   workflow_dispatch:
     inputs:
@@ -8,80 +8,66 @@ name: Public Windows installed Inno version readback only
         type: string
 permissions: {}
 jobs:
-  metadata:
+  existence:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'colombianh/test' &&
       github.repository_id == '1501192751' &&
-      github.ref == 'refs/heads/review/windows-inno-version-readback' &&
+      github.ref == 'refs/heads/review/windows-inno-sidecar-existence' &&
       toJSON(github.event.repository.private) == 'false' &&
       github.event.repository.visibility == 'public' &&
+      github.actor == 'colombianh' &&
+      github.actor_id == '202329140' &&
+      github.triggering_actor == 'colombianh' &&
+      github.run_attempt == '1' &&
       inputs.reviewed_workflow_sha == github.sha
     runs-on: windows-2025-vs2026
     timeout-minutes: 2
     steps:
-      - name: Read only exact preinstalled compiler files
+      - name: Observe one literal sidecar namespace entry
         shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
         env:
           REVIEWED_SHA: ${{ inputs.reviewed_workflow_sha }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          if ($env:REVIEWED_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:REVIEWED_SHA -cne $env:GITHUB_SHA -or
-              $env:RUNNER_ARCH -cne 'X64' -or $env:RUNNER_OS -cne 'Windows' -or
-              -not [Environment]::Is64BitOperatingSystem) { throw 'scope mismatch' }
-          $volume = [IO.DriveInfo]::new('C')
-          if ($volume.DriveType -ne [IO.DriveType]::Fixed -or $volume.DriveFormat -cne 'NTFS') {
-            throw 'fixed NTFS volume not observed'
-          }
-          function HoldNonReparse([string]$path, [bool]$directory) {
-            $attr = [IO.File]::GetAttributes($path)
-            if (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
-                (($attr -band [IO.FileAttributes]::Directory) -ne 0) -ne $directory) {
-              throw 'unexpected reparse or object kind'
+          $phase = 'scope'
+          try {
+            if ($env:REVIEWED_SHA -cnotmatch '^[0-9a-f]{40}$' -or
+                $env:REVIEWED_SHA -cne $env:GITHUB_SHA -or
+                $env:REVIEWED_SHA -cne $env:GITHUB_WORKFLOW_SHA -or
+                $env:GITHUB_RUN_ATTEMPT -cne '1' -or
+                $env:GITHUB_ACTOR -cne 'colombianh' -or
+                $env:GITHUB_ACTOR_ID -cne '202329140' -or
+                $env:GITHUB_TRIGGERING_ACTOR -cne 'colombianh' -or
+                $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+                $env:RUNNER_ARCH -cne 'X64' -or $env:RUNNER_OS -cne 'Windows' -or
+                $env:ImageOS -cne 'win25-vs2026' -or
+                -not [Environment]::Is64BitOperatingSystem) { throw 'scope mismatch' }
+            $phase = 'volume'
+            $volume = [IO.DriveInfo]::new('C:\')
+            if ($volume.DriveType -ne [IO.DriveType]::Fixed -or $volume.DriveFormat -cne 'NTFS') { throw 'volume mismatch' }
+            $phase = 'ancestors'
+            foreach ($dir in @('C:\', 'C:\Program Files (x86)', 'C:\Program Files (x86)\Inno Setup 6')) {
+              $a = [IO.File]::GetAttributes($dir)
+              if (($a -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or ($a -band [IO.FileAttributes]::Directory) -eq 0) { throw 'ancestor mismatch' }
             }
-          }
-          $parent = 'C:\Program Files (x86)'
-          $dir = 'C:\Program Files (x86)\Inno Setup 6'
-          HoldNonReparse 'C:\' $true
-          HoldNonReparse $parent $true
-          HoldNonReparse $dir $true
-          function InspectFixed([string]$leaf) {
-            $path = Join-Path $dir $leaf
-            HoldNonReparse $path $false
-            $handle = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            $phase = 'leaf'
+            $leaf = 'C:\Program Files (x86)\Inno Setup 6\ISCmplr.dll.issig'
+            $state = 'present-regular-entry-advisory'
             try {
-              $size = $handle.Length
-              if ($size -lt 64 -or $size -gt 33554432) { throw 'outside PE size bound' }
-              $reader = [IO.BinaryReader]::new($handle)
-              if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'not MZ' }
-              $handle.Position = 60
-              $pe = $reader.ReadUInt32()
-              if ($pe -lt 64 -or $pe -gt ($size - 24)) { throw 'invalid PE location' }
-              $handle.Position = $pe
-              if ($reader.ReadUInt32() -ne 0x4550) { throw 'not PE' }
-              $machine = '{0:X4}' -f $reader.ReadUInt16()
-              if ($machine -cnotin @('014C','8664')) { throw 'unexpected PE machine' }
-              $handle.Position = 0
-              $algorithm = [Security.Cryptography.SHA256]::Create()
-              try { $hash = [Convert]::ToHexString($algorithm.ComputeHash($handle)).ToLowerInvariant() }
-              finally { $algorithm.Dispose() }
-              # Advisory path-based fixed VS_VERSIONINFO access while original read handle is held.
-              # Not a verified physical FILE_ID_INFO binding or cached-trust/signature validation.
-              $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
-              $fv = @($vi.FileMajorPart, $vi.FileMinorPart, $vi.FileBuildPart, $vi.FilePrivatePart)
-              $pv = @($vi.ProductMajorPart, $vi.ProductMinorPart, $vi.ProductBuildPart, $vi.ProductPrivatePart)
-              foreach ($part in ($fv + $pv)) {
-                if ($part -isnot [int] -or $part -lt 0 -or $part -gt 65535) { throw 'non-uint16 fixed component' }
-              }
-              HoldNonReparse $path $false
-              $match = ($fv -join '.') -ceq '6.7.1.0' -and ($pv -join '.') -ceq '6.7.1.0'
-              [ordered]@{ leaf=$leaf; bytes=$size; sha256=$hash; machine=$machine; fileFixed=$fv; productFixed=$pv; matches_expected=$match }
-            } finally {
-              $handle.Dispose()
+              $a = [IO.File]::GetAttributes($leaf)
+              if (($a -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -ne 0) { $state = 'rejected-kind' }
+            } catch {
+              $e = $_.Exception
+              while ($null -ne $e.InnerException) { $e = $e.InnerException }
+              if ($e -is [IO.FileNotFoundException]) { $state = 'leaf-not-found-advisory' }
+              else { $state = 'unobserved' }
             }
+            $phase = 'receipt'
+            [ordered]@{ leaf='ISCmplr.dll.issig'; state=$state; bytesRead=0; publisherVerified=$false; handleCustodyProved=$false; mayAuthorizeCompile=$false } | ConvertTo-Json -Compress
+            if ($state -in @('rejected-kind','unobserved')) { exit 1 }
+          } catch {
+            [Console]::WriteLine(('SIDECAR_EXISTENCE_REFUSED_{0}' -f $phase.ToUpperInvariant()))
+            exit 1
           }
-          $files = @((InspectFixed 'ISCC.exe'), (InspectFixed 'ISCmplr.dll'))
-          $sameMachine = $files[0].machine -ceq $files[1].machine
-          [ordered]@{ classification='installed-version-readback-advisory'; files=$files; pairMachineMatches=$sameMachine; compilerInvoked=$false; publisherVerified=$false; mayAuthorizeCompile=$false } |
-            ConvertTo-Json -Depth 4 -Compress
