@@ -16,7 +16,7 @@ jobs:
       github.repository_id == '1501192751' &&
       github.event.repository.private == false &&
       github.event.repository.visibility == 'public' &&
-      github.ref == 'refs/heads/review/xcode27-invented-discovery-structure' &&
+      github.ref == 'refs/heads/review/xcode27-invented-discovery-layout' &&
       github.actor == 'colombianh' &&
       inputs.approved_commit == github.sha
     runs-on: xcode-27
@@ -59,6 +59,7 @@ jobs:
           listing_status=not-observed
           listing_termination=not-observed
           listing_structure=na
+          listing_layout=na
           process_cleanup=no-child
           preserve_scratch=0
           outcome=not-assessed
@@ -67,7 +68,7 @@ jobs:
             trap - EXIT
             cd / || status=1
             if [[ "$preserve_scratch" == 1 ]]; then
-              printf 'TOY_DESTINATION_DISCOVERY_ONLY showdestinations_command_exit=%s termination=%s outcome=%s context=project-scheme-defaults process_cleanup=unverified scratch_removed=0 structure=%s\n' "$listing_status" "$listing_termination" "$outcome" "$listing_structure"
+              printf 'TOY_DESTINATION_DISCOVERY_ONLY showdestinations_command_exit=%s termination=%s outcome=%s context=project-scheme-defaults process_cleanup=unverified scratch_removed=0 structure=%s layout=%s\n' "$listing_status" "$listing_termination" "$outcome" "$listing_structure" "$listing_layout"
               exit 1
             fi
             case "$scratch" in
@@ -76,7 +77,7 @@ jobs:
                       $(/usr/bin/stat -f '%d:%i' "$temp_physical") == "$temp_id" &&
                       $(/usr/bin/stat -f '%d:%i' "$scratch") == "$scratch_id" ]] &&
                    /bin/rm -rf -- "$scratch" && [[ ! -e "$scratch" && ! -L "$scratch" ]]; then
-                  printf 'TOY_DESTINATION_DISCOVERY_ONLY showdestinations_command_exit=%s termination=%s outcome=%s context=project-scheme-defaults process_cleanup=%s scratch_removed=1 structure=%s\n' "$listing_status" "$listing_termination" "$outcome" "$process_cleanup" "$listing_structure"
+                  printf 'TOY_DESTINATION_DISCOVERY_ONLY showdestinations_command_exit=%s termination=%s outcome=%s context=project-scheme-defaults process_cleanup=%s scratch_removed=1 structure=%s layout=%s\n' "$listing_status" "$listing_termination" "$outcome" "$process_cleanup" "$listing_structure" "$listing_layout"
                 else
                   hold scratch-removal-unverified
                 fi ;;
@@ -506,7 +507,7 @@ jobs:
           [[ $(/usr/bin/shasum -a 256 "ToySelection.xcodeproj/project.pbxproj" | /usr/bin/cut -d " " -f 1) == 2b411f2a7b4fb60d30d67ef2ee564fbcf5dd5b850bf68c94dad8c49c7e3161a1 ]] || hold inputs
           [[ $(/usr/bin/shasum -a 256 "ToySelection.xcodeproj/xcshareddata/xcschemes/ToySelection.xcscheme" | /usr/bin/cut -d " " -f 1) == 87ae0ad35a2516b65278cfcf132a425e1f9d3df5b3a223a56b2385071cf4f9ef ]] || hold inputs
           [[ $(/usr/bin/shasum -a 256 "ToyTests.swift" | /usr/bin/cut -d " " -f 1) == 87807f510754b80046a549117d034ad538055ad236bb1b4de556c13f9503f86c ]] || hold inputs
-          /bin/cat > 'toy_destination_gate.py' <<'TOY_DISCOVERY_SHAPE_V5'
+          /bin/cat > 'toy_destination_gate.py' <<'TOY_DISCOVERY_LAYOUT_V6'
           """Invented scheme: one bounded parent pipe; publish enums and status only."""
           import errno
           import os
@@ -740,6 +741,87 @@ jobs:
               return f"a{counts[0]}-i{counts[1]}-{label}"
           
           
+          
+          # Strictly diagnostic, only for zero exact section headings + pre-header row.
+          # The trace is a closed vocabulary; this path never admits any row.
+          LAYOUT_POSITION = ("none", "before", "after", "both")
+          LAYOUT_FAMILY = ("absent", "bare-available", "bare-ineligible", "decorated-available",
+                           "decorated-ineligible", "available-other", "ineligible-other",
+                           "generic-heading", "mixed")
+          LAYOUT_ROW = ("known-available-shape", "known-ineligible-shape", "brace-other",
+                        "brace-comma", "brace-open", "json-like")
+          LAYOUT_KEYS = (b"platform", b"arch", b"variant", b"id", b"name", b"OS", b"error")
+          SGR_DECORATION = re.compile(rb"\x1b\[[0-9;]{0,12}m")
+          
+          
+          def heading_family(line):
+              plain = SGR_DECORATION.sub(b"", line).strip(b" \t\r")
+              plain = plain.replace(b"\xe2\x80\x9c",b'"').replace(b"\xe2\x80\x9d",b'"')
+              plain = plain.replace(b"\xe2\x80\x98",b"'").replace(b"\xe2\x80\x99",b"'")
+              if plain == AVAILABLE and line != AVAILABLE:
+                  return "decorated-available"
+              if plain == INELIGIBLE and line != INELIGIBLE:
+                  return "decorated-ineligible"
+              low = plain.lower()
+              if low == b"available destinations:":
+                  return "bare-available"
+              if low == b"ineligible destinations:":
+                  return "bare-ineligible"
+              if low.startswith((b"available destinations", b"eligible destinations")):
+                  return "available-other"
+              if low.startswith((b"ineligible destinations", b"unavailable destinations")):
+                  return "ineligible-other"
+              if low.startswith(b"destinations") and low.endswith(b":"):
+                  return "generic-heading"
+              return "absent"
+          
+          
+          def row_layout(line):
+              if line.lstrip(b"{ \t").startswith(b'"'):
+                  return "json-like"
+              if line.endswith(b"},"):
+                  return "brace-comma"
+              if not line.endswith(b"}"):
+                  return "brace-open"
+              if available_row(line) is not None:
+                  return "known-available-shape"
+              if ineligible_row(line):
+                  return "known-ineligible-shape"
+              return "brace-other"
+          
+          
+          def headingless_layout(raw):
+              if type(raw) is not bytes or not 0 < len(raw) <= CAP:
+                  return "na"
+              lines = [line.strip(b" \t\r") for line in raw.split(b"\n")]
+              first_row = next((i for i, line in enumerate(lines) if line.startswith(b"{")), None)
+              if first_row is None:
+                  return "na"
+              if AVAILABLE in lines or INELIGIBLE in lines:
+                  return "na"
+              # Keep only a saturated nonblank prefix count and a closed heading class.
+              # No line lengths, text fragments, raw keys or values leave this process.
+              prefix = min(2, sum(bool(line) for line in lines[:first_row]))
+              positions = set()
+              families = set()
+              for i, line in enumerate(lines):
+                  if not 0 < len(line) <= 256 or line.startswith(b"{"):
+                      continue
+                  family = heading_family(line)
+                  if family != "absent":
+                      positions.add("before" if i < first_row else "after")
+                      families.add(family)
+              where = "both" if len(positions) > 1 else next(iter(positions), "none")
+              shape = "mixed" if len(families) > 1 else next(iter(families), "absent")
+              first = lines[first_row]
+              known_prefixes = {
+                  field.lstrip(b" \t").partition(b":")[0]
+                  for field in first[1:].split(b",",16)[:16] if b":" in field
+              }
+              mask = sum(1 << idx for idx, key in enumerate(LAYOUT_KEYS) if key in known_prefixes)
+              return f"p{prefix}-h{where}-{shape}-r{row_layout(first)}-k{mask:02x}"
+          
+          
           DRIVER_ROOT = "/Applications/Xcode_27.3_Release_Candidate.app/Contents/Developer"
           DRIVER = DRIVER_ROOT + "/usr/bin/xcodebuild"
           DISCOVERY = (DRIVER, "-project", "ToySelection.xcodeproj", "-scheme", "ToySelection", "-showdestinations")
@@ -952,19 +1034,20 @@ jobs:
                   else:
                       outcome = classify(data)
                   detail = listing_structure(data) if outcome in ("listing-shape", "ineligible-listing-shape") else "na"
-                  return code, outcome, "direct-child-reaped", detail
+                  layout = headingless_layout(data) if detail == "a0-i0-row-before-header" else "na"
+                  return code, outcome, "direct-child-reaped", detail, layout
               finally:
                   if writefd is not None:
                       os.close(writefd)
                   os.close(readfd)
           
           
-          def receipt(code, outcome, state, detail="na"):
+          def receipt(code, outcome, state, detail="na", layout="na"):
               if code is None:
-                  return "not-observed:not-observed:" + outcome + ":" + state + ":" + detail
+                  return "not-observed:not-observed:" + outcome + ":" + state + ":" + detail + ":" + layout
               if code < 0:
-                  return str(128 - code) + ":signaled:" + outcome + ":" + state + ":" + detail
-              return str(code) + ":exited:" + outcome + ":" + state + ":" + detail
+                  return str(128 - code) + ":signaled:" + outcome + ":" + state + ":" + detail + ":" + layout
+              return str(code) + ":exited:" + outcome + ":" + state + ":" + detail + ":" + layout
           
           
           if __name__ == "__main__":
@@ -980,8 +1063,8 @@ jobs:
                   print(receipt(None, "capture-scope", "no-child"))
               else:
                   print(receipt(*observe(sys.argv[1], lambda: interrupted)))
-          TOY_DISCOVERY_SHAPE_V5
-          [[ $(/usr/bin/shasum -a 256 toy_destination_gate.py | /usr/bin/cut -d " " -f 1) == b536115bce6ba132e2b7d6d8787546fb58b3d20c81f19365ed80f1d1214e6862 ]] || hold destination-parser-pin
+          TOY_DISCOVERY_LAYOUT_V6
+          [[ $(/usr/bin/shasum -a 256 toy_destination_gate.py | /usr/bin/cut -d " " -f 1) == 54f822b850726cf183926650df229f239bd810bb6495b84cea9263508656e1e5 ]] || hold destination-parser-pin
           python=/opt/homebrew/bin/python3
           [[ -x "$python" ]] || hold metadata-interpreter
           clean_python() {
@@ -993,12 +1076,13 @@ jobs:
           process_cleanup=unverified
           outcome=capture-receipt-unavailable
           if capture_receipt=$(clean_python "$scratch/project/toy_destination_gate.py" "$scratch") &&
-             [[ "$capture_receipt" =~ ^(not-observed|[0-9]{1,3}):(not-observed|exited|signaled):(eligible-standard-arm64|listing-shape|ineligible-listing-shape|listing-unavailable|no-eligible-arm64|ambiguous-arm64|nonstandard-arm64|listing-command-failed|capture-timeout|capture-interrupted|capture-overflow|capture-scope|capture-start-failed|capture-error|capture-custody-lost|capture-custody-unsupported):(direct-child-reaped|no-child|unverified):(na|a[012]-i[012]-(other-structure|unexpected-header|section-order|no-available-header|row-before-header|available-not-row|available-row-bound|available-row-trailer|available-field-syntax|available-duplicate-key|available-key-os|available-key-error|available-key-other|available-value-shape|available-platform-missing|available-platform-other|available-arch-missing|available-arch-other|available-id-missing|available-id-shape|available-name-missing|available-generic-repeat|ineligible-empty|ineligible-not-row|ineligible-field-syntax|ineligible-duplicate-key|ineligible-key-other|ineligible-reason-position|ineligible-required-fields|ineligible-value-shape))$ ]]; then
+             [[ "$capture_receipt" =~ ^(not-observed|[0-9]{1,3}):(not-observed|exited|signaled):(eligible-standard-arm64|listing-shape|ineligible-listing-shape|listing-unavailable|no-eligible-arm64|ambiguous-arm64|nonstandard-arm64|listing-command-failed|capture-timeout|capture-interrupted|capture-overflow|capture-scope|capture-start-failed|capture-error|capture-custody-lost|capture-custody-unsupported):(direct-child-reaped|no-child|unverified):(na|a[012]-i[012]-(other-structure|unexpected-header|section-order|no-available-header|row-before-header|available-not-row|available-row-bound|available-row-trailer|available-field-syntax|available-duplicate-key|available-key-os|available-key-error|available-key-other|available-value-shape|available-platform-missing|available-platform-other|available-arch-missing|available-arch-other|available-id-missing|available-id-shape|available-name-missing|available-generic-repeat|ineligible-empty|ineligible-not-row|ineligible-field-syntax|ineligible-duplicate-key|ineligible-key-other|ineligible-reason-position|ineligible-required-fields|ineligible-value-shape)):(na|p[012]-h(none|before|after|both)-(absent|bare-available|bare-ineligible|decorated-available|decorated-ineligible|available-other|ineligible-other|generic-heading|mixed)-r(known-available-shape|known-ineligible-shape|brace-other|brace-comma|brace-open|json-like)-k[0-7][0-9a-f])$ ]]; then
             listing_status=${BASH_REMATCH[1]}
             listing_termination=${BASH_REMATCH[2]}
             outcome=${BASH_REMATCH[3]}
             process_cleanup=${BASH_REMATCH[4]}
             listing_structure=${BASH_REMATCH[5]}
+            listing_layout=${BASH_REMATCH[7]}
           else
             exit 1
           fi
